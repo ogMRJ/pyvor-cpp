@@ -6,7 +6,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: {repository: MRJ-Badshah/pyvor, path: pyvor-src}
+        with: {repository: ogMRJ/pyvor, path: pyvor-src}
       - name: Build pyvorc
         run: g++ -std=c++17 -O2 -o pyvorc main.cc
       - name: Smoke test on sibling examples
