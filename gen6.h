@@ -116,6 +116,13 @@ inline std::pair<std::string,Ty*> Gen::gen_module_method(const std::string& mod,
         if (name == "get") return {"pv_http_get(" + codes[0] + ")", Tnew("str")};
         if (name == "status") return {"pv_http_status(" + codes[0] + ")", Tnew("int")};
     }
+    if (mod == "simd") {
+        std::string spre = vec_prefix(Tnew("float"));
+        if (name == "vadd" || name == "vmul") return {spre + name + "(" + codes[0] + ", " + codes[1] + ")", Tnew("list", Tnew("float"))};
+        if (name == "vadd_scalar" || name == "vmul_scalar") return {spre + name + "(" + codes[0] + ", ((double)(" + codes[1] + ")))", Tnew("list", Tnew("float"))};
+        if (name == "vdot") return {spre + "vdot(" + codes[0] + ", " + codes[1] + ")", Tnew("float")};
+        if (name == "vsum" || name == "vmin" || name == "vmax") return {spre + name + "(" + codes[0] + ")", Tnew("float")};
+    }
     if (mod == "thread") {
         if (name == "spawn") {
             Node* fn_node = args[0];

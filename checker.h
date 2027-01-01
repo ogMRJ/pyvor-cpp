@@ -77,18 +77,45 @@ struct Checker {
                 if (a->cls != b->cls) throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
             } else if (other->kind == "class") {
                 auto it = trait_impls.find(tq->cls);
-                bool ok = it != trait_impls.end() && std::find(it->second.begin(), it->second.end(), other->cls) != it->second.end();
+                bool ok = false;
+                if (it != trait_impls.end()) {
+                    std::string q = other->cls;
+                    std::set<std::string> seen_t;
+                    while (!q.empty() && !seen_t.count(q)) {
+                        seen_t.insert(q);
+                        if (std::find(it->second.begin(), it->second.end(), q) != it->second.end()) { ok = true; break; }
+                        auto cit = classes.find(q);
+                        q = cit == classes.end() ? "" : cit->second->base;
+                    }
+                }
                 if (!ok) throw PvError(ctx + ": class '" + show_ty(other) + "' does not implement trait '" + show_ty(tq) + "'", line);
             } else {
                 throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
             }
             return a;
         }
+        if (a->kind == "class" && b->kind == "class" && a->cls != b->cls) {
+            std::string q = b->cls;
+            std::set<std::string> seen;
+            while (!q.empty() && !seen.count(q)) {
+                seen.insert(q);
+                if (q == a->cls) return a;
+                auto cit = classes.find(q);
+                q = cit == classes.end() ? "" : cit->second->base;
+            }
+            throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
+        }
         if (a->kind != b->kind)
             throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
         if (a->kind == "list") unify(a->elem, b->elem, line, ctx);
         else if (a->kind == "dict") { unify(a->elem, b->elem, line, ctx); unify(a->val, b->val, line, ctx); }
         else if (a->kind == "result") { unify(a->elem, b->elem, line, ctx); unify(a->val, b->val, line, ctx); }
+        else if (a->kind == "task") {
+            unify(a->elem, b->elem, line, ctx);
+            if (a->cls.empty()) a->cls = b->cls;
+            else if (b->cls.empty()) b->cls = a->cls;
+            else if (a->cls != b->cls) throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
+        }
         else if ((a->kind == "class" || a->kind == "enum") && a->cls != b->cls)
             throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
         return a;
@@ -136,6 +163,7 @@ struct Checker {
         if (ann->kind == "list") return Tnew("list", _ann_ty(ann->a, line));
         if (ann->kind == "dict") return Tnew("dict", _ann_ty(ann->a, line), _ann_ty(ann->b, line));
         if (ann->kind == "result") return Tnew("result", _ann_ty(ann->a, line), _ann_ty(ann->b, line));
+        if (ann->kind == "task") return Tnew("task", _ann_ty(ann->a, line), nullptr, "");
         if (ann->kind == "class") {
             std::string name = ann->parts.empty() ? "" : ann->parts[0];
             auto sit = cur_subst.find(name);

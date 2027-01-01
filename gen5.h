@@ -180,6 +180,18 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
     if (checker->classes.count(qual) || checker->class_templates.count(qual))
         return gen_construct(qual, e->child, e);
     auto fit = checker->funcs.find(qual);
+    if (fit != checker->funcs.end() && fit->second->node->is_async) {
+        auto* fi = fit->second;
+        std::vector<std::string> scodes;
+        for (size_t i2 = 0; i2 < e->child.size(); i2++) {
+            std::string ac = arg_codes[i2];
+            Ty* pty = i2 < fi->sig_p.size() ? deref(fi->sig_p[i2]) : deref(arg_tys[i2]);
+            if (pty->kind == "str" && !_is_temp_str(e->child[i2])) ac = "pv_str_retain(" + ac + ")";
+            else ac = _clone_if(ac, arg_tys[i2]);
+            scodes.push_back(ac);
+        }
+        return {"pv_task_spawn_" + san_name(qual) + "(" + join_strs(scodes, ", ") + ")", Tnew("task", fi->sig_r, nullptr, qual)};
+    }
     if (fit != checker->funcs.end()) {
         auto* fi = fit->second;
         return {_emit_call(fi->node->cname, {}, e->child, fi->sig_p, fi->sig_r), fi->sig_r};

@@ -331,7 +331,7 @@ static void build_c(const std::string& c_code, const std::string& out_path, cons
     std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
     std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
     write_file_str(c_path, c_code);
-    std::string cmd = shell_quote(cc) + " -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11";
+    std::string cmd = shell_quote(cc) + " -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11 -Wno-incompatible-pointer-types";
     if (march_native) cmd += " -march=native";
     cmd += " -o " + shell_quote(out_path) + " " + shell_quote(c_path) + " -lm";
     for (auto& l : _extra_link_libs()) cmd += " " + l;
@@ -358,7 +358,7 @@ static std::string gen_llvm_ir(const std::string& srcfile, const std::string& op
     std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
     std::string ll_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".ll";
     write_file_str(c_path, c_code);
-    std::string cmd = shell_quote(clang) + " -S -emit-llvm -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11";
+    std::string cmd = shell_quote(clang) + " -S -emit-llvm -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11 -Wno-incompatible-pointer-types";
     if (march_native) cmd += " -march=native";
     cmd += " -o " + shell_quote(ll_path) + " " + shell_quote(c_path);
     std::string output;
@@ -869,6 +869,95 @@ static void write_lock(const std::string& root, const std::map<std::string, Lock
     out += lock.empty() ? "}\n}\n" : "\n  }\n}\n";
     write_file_str(joinp(root, "pyvor.lock"), out);
 }
+static std::array<long,3> version_tuple(const std::string& v) {
+    std::array<long,3> out{0,0,0};
+    size_t start = 0;
+    for (int i = 0; i < 3; i++) {
+        size_t dot = (i < 2) ? v.find('.', start) : std::string::npos;
+        std::string part = v.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (part.empty() || part.find_first_not_of("0123456789") != std::string::npos)
+            throw PvError("invalid package version '" + v + "' (expected x.y.z)");
+        out[(size_t)i] = std::stol(part);
+        if (i < 2) {
+            if (dot == std::string::npos) throw PvError("invalid package version '" + v + "' (expected x.y.z)");
+            start = dot + 1;
+        } else if (v.find('.', start) != std::string::npos) {
+            throw PvError("invalid package version '" + v + "' (expected x.y.z)");
+        }
+    }
+    return out;
+}
+static bool version_ok(const std::string& v) {
+    try { version_tuple(v); return true; } catch (...) { return false; }
+}
+static std::string pick_version(std::vector<std::string> versions, const std::string& spec) {
+    if (versions.empty()) throw PvError("registry package has no versions");
+    auto by_tuple = [](const std::string& a, const std::string& b) { return version_tuple(a) < version_tuple(b); };
+    std::sort(versions.begin(), versions.end(), by_tuple);
+    if (spec.empty()) return versions.back();
+    if (spec[0] == '^') {
+        auto base = version_tuple(spec.substr(1));
+        std::vector<std::string> cand;
+        for (auto& v : versions) {
+            auto t = version_tuple(v);
+            if (t < base) continue;
+            bool ok = false;
+            if (base[0] > 0) ok = t[0] == base[0];
+            else if (base[1] > 0) ok = t[0] == 0 && t[1] == base[1];
+            else ok = t == base;
+            if (ok) cand.push_back(v);
+        }
+        if (cand.empty()) throw PvError("no version satisfying '" + spec + "' (available: " + join_strs(versions, ", ") + ")");
+        return cand.back();
+    }
+    (void)version_tuple(spec);
+    if (std::find(versions.begin(), versions.end(), spec) != versions.end()) return spec;
+    throw PvError("version '" + spec + "' not found in registry (available: " + join_strs(versions, ", ") + ")");
+}
+static std::string fetch_url_text(const std::string& url) {
+    std::string out;
+    int rc = run_cmd_capture("curl -fsSL " + shell_quote(url), out);
+    if (rc != 0) throw PvError("cannot fetch " + url + ": " + trim_str(out).substr(0, 200));
+    return out;
+}
+static std::vector<std::string> json_versions(const std::string& index) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < index.size()) {
+        if (index[i] != '"') { i++; continue; }
+        size_t j = index.find('"', i + 1);
+        if (j == std::string::npos) break;
+        std::string tok = index.substr(i + 1, j - i - 1);
+        size_t k = j + 1;
+        while (k < index.size() && std::isspace((unsigned char)index[k])) k++;
+        if (k < index.size() && index[k] == ':' && version_ok(tok) &&
+            std::find(out.begin(), out.end(), tok) == out.end())
+            out.push_back(tok);
+        i = j + 1;
+    }
+    return out;
+}
+static std::vector<std::string> json_files_for(const std::string& index, const std::string& ver) {
+    std::vector<std::string> out;
+    std::string needle = "\"" + ver + "\"";
+    auto p = index.find(needle);
+    if (p == std::string::npos) return out;
+    auto lb = index.find('[', p);
+    if (lb == std::string::npos) return out;
+    auto rb = index.find(']', lb);
+    if (rb == std::string::npos) return out;
+    std::string seg = index.substr(lb, rb - lb + 1);
+    size_t i = 0;
+    while (i < seg.size()) {
+        auto q1 = seg.find('"', i);
+        if (q1 == std::string::npos) break;
+        auto q2 = seg.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        out.push_back(seg.substr(q1 + 1, q2 - q1 - 1));
+        i = q2 + 1;
+    }
+    return out;
+}
 struct PkgSource { std::string name; std::string version; std::vector<std::pair<std::string,std::string>> files; };
 static PkgSource read_package_source(const std::string& source) {
     std::error_code ec;
@@ -907,12 +996,89 @@ static PkgSource read_package_source(const std::string& source) {
         if (rc != 0) throw PvError("git clone failed for '" + source + "': " + trim_str(output).substr(0, 300));
         return read_package_source(dest);
     }
+    {
+        const char* rurl = std::getenv("PYVOR_REGISTRY_URL");
+        std::string nm = source, spec;
+        auto at = source.find('@');
+        if (at != std::string::npos) { nm = source.substr(0, at); spec = source.substr(at + 1); }
+        bool name_ok = !nm.empty() && nm.find_first_of("/:\\") == std::string::npos;
+        if (rurl && *rurl && name_ok) {
+            std::string base = trim_str(rurl);
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            std::string index = fetch_url_text(base + "/" + nm + "/index.json");
+            std::string ver = pick_version(json_versions(index), spec);
+            auto rels = json_files_for(index, ver);
+            if (rels.empty()) throw PvError("registry package '" + nm + "@" + ver + "' lists no files");
+            std::string tmpdir = (dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string()) + "/pyvor_reg_" + std::to_string((long long)getpid());
+            std::vector<std::pair<std::string, std::string>> files;
+            for (auto& rel : rels) {
+                std::string dest = joinp(tmpdir, rel);
+                std::error_code ec2;
+                fs::create_directories(dir_of(dest), ec2);
+                write_file_str(dest, fetch_url_text(base + "/" + nm + "/" + ver + "/" + rel));
+                files.push_back({rel, dest});
+            }
+            std::sort(files.begin(), files.end());
+            return {nm, ver, files};
+        }
+    }
     const char* envr = std::getenv("PYVOR_REGISTRY");
     std::string registry = envr ? std::string(envr) : dir_of(abs_path("/proc/self/exe")) + "/registry";
     if (envr && !*envr) registry = dir_of(abs_path("/proc/self/exe")) + "/registry";
     std::string cand = joinp(registry, source);
     if (dir_exists(cand)) return read_package_source(cand);
     throw PvError("cannot find package '" + source + "' (not a local path, git URL, or registry entry in " + registry + ")");
+}
+static int cmd_publish(const std::vector<std::string>& args) {
+    if (args.size() != 2) { std::fprintf(stderr, "usage: pyvor publish <package-dir> <registry-dir>\n"); return 2; }
+    std::string pkgdir = args[0], regdir = args[1];
+    std::error_code ec;
+    if (!dir_exists(pkgdir)) throw PvError("package directory not found: " + pkgdir);
+    std::string name, version = "0.1.0";
+    if (file_exists(joinp(pkgdir, "pyvor.toml"))) {
+        auto mf = load_manifest(pkgdir);
+        auto it = mf.root.find("name");
+        if (it != mf.root.end()) name = it->second;
+        auto vit = mf.root.find("version");
+        if (vit != mf.root.end()) version = vit->second;
+    }
+    if (name.empty()) name = base_of(abs_path(pkgdir));
+    (void)version_tuple(version);
+    std::string srcdir = dir_exists(joinp(pkgdir, "src")) ? joinp(pkgdir, "src") : pkgdir;
+    std::vector<std::string> rels;
+    for (auto& ent : fs::recursive_directory_iterator(srcdir)) {
+        if (ent.is_regular_file() && ent.path().extension() == ".pv")
+            rels.push_back(fs::relative(ent.path(), srcdir, ec).string());
+    }
+    std::sort(rels.begin(), rels.end());
+    if (rels.empty()) throw PvError("package '" + pkgdir + "' contains no .pv modules");
+    std::string dest = joinp(joinp(regdir, name), version);
+    for (auto& rel : rels) {
+        std::string target = joinp(dest, rel);
+        fs::create_directories(dir_of(target), ec);
+        fs::copy_file(joinp(srcdir, rel), target, fs::copy_options::overwrite_existing, ec);
+    }
+    std::string pkgreg = joinp(regdir, name);
+    std::vector<std::string> vers;
+    for (auto& ent : fs::directory_iterator(pkgreg))
+        if (ent.is_directory() && version_ok(ent.path().filename().string())) vers.push_back(ent.path().filename().string());
+    std::sort(vers.begin(), vers.end(), [](const std::string& a, const std::string& b){ return version_tuple(a) < version_tuple(b); });
+    std::string idx = "{\"name\": \"" + json_escape(name) + "\", \"versions\": {";
+    for (size_t i = 0; i < vers.size(); i++) {
+        if (i) idx += ", ";
+        idx += "\"" + vers[i] + "\": {\"files\": [";
+        std::vector<std::string> frels;
+        std::string vdir = joinp(pkgreg, vers[i]);
+        for (auto& ent : fs::recursive_directory_iterator(vdir))
+            if (ent.is_regular_file() && ent.path().extension() == ".pv") frels.push_back(fs::relative(ent.path(), vdir, ec).string());
+        std::sort(frels.begin(), frels.end());
+        for (size_t j = 0; j < frels.size(); j++) { if (j) idx += ", "; idx += "\"" + json_escape(frels[j]) + "\""; }
+        idx += "]}";
+    }
+    idx += "}}\n";
+    write_file_str(joinp(pkgreg, "index.json"), idx);
+    std::printf("published %s@%s (%zu file(s)) to %s\n", name.c_str(), version.c_str(), rels.size(), pkgreg.c_str());
+    return 0;
 }
 static void update_manifest_deps(const std::string& root, const std::string& name, const std::string& source) {
     std::string path = joinp(root, "pyvor.toml");
@@ -1169,6 +1335,7 @@ static void print_help() {
     std::printf("  pyvor fmt [--check] FILE...       format source in place\n");
     std::printf("  pyvor lsp                         language server (stdio, diagnostics)\n");
     std::printf("  pyvor repl                        interactive REPL\n");
+    std::printf("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory\n");
     std::printf("  pyvor init [NAME]                 scaffold a project\n");
     std::printf("  pyvor add <name|path|git-url>     install a package into .pyvor/packages\n");
     std::printf("  pyvor install | remove <name> | list\n");
@@ -1179,6 +1346,7 @@ int main(int argc, char** argv) {
     if (av[0] == "-V" || av[0] == "--version") { std::printf("Pyvor %s\n", VERSION_STR); return 0; }
     std::string cmd = av[0];
     try {
+        if (cmd == "publish") return cmd_publish(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "repl") return cmd_repl(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "lsp") return cmd_lsp(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "fmt") return cmd_fmt(std::vector<std::string>(av.begin() + 1, av.end()));
@@ -1264,7 +1432,7 @@ int main(int argc, char** argv) {
             if (!emcc.empty()) {
                 if (out.empty()) out = srcfile.substr(0, srcfile.rfind('.')) + ".wasm";
                 std::string o2;
-                int rc = run_cmd_capture(shell_quote(emcc) + " -O" + opt + " -std=gnu11 -o " + shell_quote(out) + " " + shell_quote(c_path), o2);
+                int rc = run_cmd_capture(shell_quote(emcc) + " -O" + opt + " -std=gnu11 -Wno-incompatible-pointer-types -o " + shell_quote(out) + " " + shell_quote(c_path), o2);
                 std::error_code ec; fs::remove(c_path, ec);
                 return rc;
             }
@@ -1274,7 +1442,7 @@ int main(int argc, char** argv) {
                 int rc = 1;
                 for (auto* tgt : {"wasm32-wasi", "wasm32-wasip1"}) {
                     std::string o2;
-                    rc = run_cmd_capture(shell_quote(clang) + " --target=" + tgt + " -O" + opt + " -std=gnu11 -o " + shell_quote(out) + " " + shell_quote(c_path) + " -lm", o2);
+                    rc = run_cmd_capture(shell_quote(clang) + " --target=" + tgt + " -O" + opt + " -std=gnu11 -Wno-incompatible-pointer-types -o " + shell_quote(out) + " " + shell_quote(c_path) + " -lm", o2);
                     if (rc == 0) break;
                     errs += "[" + std::string(tgt) + "] " + trim_str(o2) + "\n";
                 }

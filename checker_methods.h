@@ -246,6 +246,14 @@ inline Ty* Checker::_check_call(Node* e) {
             throw PvError("function '" + name + "' takes " + std::to_string(f->param_tys.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
         for (size_t i = 0; i < e->child.size(); i++)
             unify(f->param_tys[i], check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in call to '" + name + "'");
+        if (f->node->is_async) {
+            for (auto* pt : f->param_tys) {
+                std::string pk = deref(pt)->kind;
+                if (pk == "list" || pk == "dict" || pk == "builder")
+                    throw PvError("async function '" + name + "' cannot take list/dict/builder parameters yet", line);
+            }
+            return Tnew("task", f->ret_ty, nullptr, qual);
+        }
         return f->ret_ty;
     }
     if (env.count(name)) throw PvError("'" + name + "' is a value, not a function", line);
@@ -400,6 +408,13 @@ inline Ty* Checker::_check_module_method(const std::string& mod, const std::stri
     if (mod == "http") {
         if (name == "get") { arity(1); strarg(0); return Tnew("str"); }
         if (name == "status") { arity(1); strarg(0); return Tnew("int"); }
+        return unknown();
+    }
+    if (mod == "simd") {
+        if (name == "vadd" || name == "vmul") { arity(2); listof(0, "float"); listof(1, "float"); return Tnew("list", Tnew("float")); }
+        if (name == "vdot") { arity(2); listof(0, "float"); listof(1, "float"); return Tnew("float"); }
+        if (name == "vadd_scalar" || name == "vmul_scalar") { arity(2); listof(0, "float"); num(1); return Tnew("list", Tnew("float")); }
+        if (name == "vsum" || name == "vmin" || name == "vmax") { arity(1); listof(0, "float"); return Tnew("float"); }
         return unknown();
     }
     if (mod == "thread") {

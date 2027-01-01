@@ -90,6 +90,13 @@ inline std::vector<std::string> Gen::gen_expr_stmt_lines(Node* e, const std::str
         std::string tmp = fresh("s");
         return {ind + "PvStr " + tmp + " = " + pr.first + ";", ind + "pv_str_decref(" + tmp + ");"};
     }
+    if ((deref(pr.second)->kind == "list" || deref(pr.second)->kind == "dict") && _is_temp_container(e)) {
+        std::string tmp = fresh("t");
+        std::string freefn = deref(pr.second)->kind == "list"
+            ? vec_prefix(deref(pr.second)->elem) + "free(" + tmp + ");"
+            : map_prefix(deref(pr.second)) + "free(" + tmp + ");";
+        return {ind + "{ " + c_type(deref(pr.second)) + " " + tmp + " = " + pr.first + "; " + freefn + " }"};
+    }
     if (deref(pr.second)->kind == "void")
         return {ind + pr.first + ";"};
     return {ind + "(void)(" + pr.first + ");"};
@@ -245,6 +252,7 @@ inline std::vector<std::string> Gen::gen_stmt(Node* s, int level, Node* funcdef)
                 lines.push_back(ind + _deref_name(s->name) + " = " + tmp + ";");
                 return lines;
             }
+            ec = _cast_class(ec, pr.second, at);
             ec = _trait_wrap(ec, pr.second, at);
             return {ind + "v_" + s->name + " = " + ec + ";"};
         }
@@ -270,6 +278,7 @@ inline std::vector<std::string> Gen::gen_stmt(Node* s, int level, Node* funcdef)
             lines.push_back(ind + _deref_name(s->name) + " = " + tmp + ";");
             return lines;
         }
+        ec = _cast_class(ec, pr.second, _var_ty(s->name, funcdef));
         ec = _trait_wrap(ec, pr.second, _var_ty(s->name, funcdef));
         return {ind + "v_" + s->name + " = " + ec + ";"};
     }
@@ -534,6 +543,7 @@ inline std::vector<std::string> Gen::gen_stmt(Node* s, int level, Node* funcdef)
         }
         ec = _promote(ec, et, ret);
         ec = _copy_for_assign(ec, ret, s->f["expr"]);
+        ec = _cast_class(ec, et, ret);
         ec = _trait_wrap(ec, et, ret);
         if (deref(ret)->kind == "str" && !_is_temp_str(s->f["expr"]))
             ec = "pv_str_retain(" + ec + ")";
@@ -692,6 +702,7 @@ inline std::string Gen::generate() {
     out += vec_helper_defs();
     out += map_helper_defs();
     out += result_helper_defs();
+    out += task_helper_defs();
     out += split_join_defs();
     out += class_helper_defs();
     out += enum_helper_defs();

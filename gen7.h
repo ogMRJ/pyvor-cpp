@@ -185,6 +185,12 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
         auto ec_pr = gen_expr(e->f["e"]);
         return {"({ " + c_type(rt) + " " + tmp + " = " + ec_pr.first + "; if (!" + pre + "is_ok(" + tmp + ")) return " + tmp + "; " + tmp + ".u.ok; })", rt->elem};
     }
+    if (k == "await") {
+        auto ec_pr = gen_expr(e->f["e"]);
+        Ty* et = deref(ec_pr.second);
+        std::string tmp = fresh("task");
+        return {"({ PvTask_" + san_name(et->cls) + " " + tmp + " = " + ec_pr.first + "; if (!" + tmp + ".box->done) pv_thread_join(" + tmp + ".tid); " + tmp + ".box->result; })", et->elem};
+    }
     if (k == "binop") return gen_binop_expr(e);
     if (k == "slice") {
         auto oc_pr = gen_expr(e->f["obj"]);

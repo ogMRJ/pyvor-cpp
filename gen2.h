@@ -82,6 +82,43 @@ inline std::string Gen::vec_helper_defs() {
             out.push_back("static inline double " + pre + "mean(" + vtname + " v) {\n"
                 "    if (v.n == 0) return 0.0;\n"
                 "    return " + pre + "sum(v) / (double)v.n;\n}");
+            out.push_back("static inline " + vtname + " " + pre + "vadd(" + vtname + " a, " + vtname + " b) {\n"
+                "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + b.d[i]; }\n"
+                "    return r;\n}");
+            out.push_back("static inline " + vtname + " " + pre + "vmul(" + vtname + " a, " + vtname + " b) {\n"
+                "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * b.d[i]; }\n"
+                "    return r;\n}");
+            out.push_back("static inline " + vtname + " " + pre + "vadd_scalar(" + vtname + " a, double s) {\n"
+                "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + s; }\n"
+                "    return r;\n}");
+            out.push_back("static inline " + vtname + " " + pre + "vmul_scalar(" + vtname + " a, double s) {\n"
+                "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * s; }\n"
+                "    return r;\n}");
+            out.push_back("static inline double " + pre + "vdot(" + vtname + " a, " + vtname + " b) {\n"
+                "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
+                "    double s = 0.0;\n"
+                "    for (int64_t i = 0; i < a.n; i++) s += a.d[i] * b.d[i];\n"
+                "    return s;\n}");
+            out.push_back("static inline double " + pre + "vsum(" + vtname + " v) {\n"
+                "    double s = 0.0;\n"
+                "    for (int64_t i = 0; i < v.n; i++) s += v.d[i];\n"
+                "    return s;\n}");
+            out.push_back("static inline double " + pre + "vmin(" + vtname + " v) {\n"
+                "    if (v.n == 0) return 0.0;\n"
+                "    double m = v.d[0];\n"
+                "    for (int64_t i = 1; i < v.n; i++) if (v.d[i] < m) m = v.d[i];\n"
+                "    return m;\n}");
+            out.push_back("static inline double " + pre + "vmax(" + vtname + " v) {\n"
+                "    if (v.n == 0) return 0.0;\n"
+                "    double m = v.d[0];\n"
+                "    for (int64_t i = 1; i < v.n; i++) if (v.d[i] > m) m = v.d[i];\n"
+                "    return m;\n}");
         }
         out.push_back("static inline " + etname + " " + pre + "pop(" + vtname + "* v) {\n"
             "    if (v->n == 0) pv_bounds_fail(\"pop from empty list\");\n"

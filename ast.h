@@ -48,6 +48,7 @@ struct Node {
     std::string enum_variant_qual;
     int enum_variant_idx = -1;
     bool is_extern = false;
+    bool is_async = false;
     bool has_expr = false;
 };
 static std::vector<std::unique_ptr<Node>> g_node_arena;

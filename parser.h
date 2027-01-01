@@ -68,6 +68,12 @@ struct Parser {
             expect("]");
             Ann* a = new_ann("result"); a->a = okt; a->b = errt; return a;
         }
+        if (name == "Task") {
+            expect("[");
+            Ann* inner = parse_type();
+            expect("]");
+            Ann* a = new_ann("task"); a->a = inner; return a;
+        }
         if ((name == "int" || name == "float" || name == "bool" || name == "str" || name == "void") && !at(".")) {
             Ann* a = new_ann(name); a->parts = {name}; return a;
         }
@@ -106,6 +112,14 @@ struct Parser {
 
     Node* parse_stmt(bool top) {
         Tok t = peek();
+        if (at_name("async")) {
+            if (!top) throw PvError("async functions must be defined at the top level", t.line);
+            advance();
+            if (!at_name("def")) throw PvError("expected 'def' after 'async'", t.line);
+            Node* fd = parse_funcdef();
+            fd->is_async = true;
+            return fd;
+        }
         if (at_name("def")) {
             if (!top) throw PvError("Pyvor v0.1: functions must be defined at the top level", t.line);
             return parse_funcdef();
@@ -577,6 +591,10 @@ struct Parser {
         return left;
     }
     Node* parse_unary() {
+        if (at_name("await")) {
+            Tok t = advance();
+            Node* n = new_node("await", t.line); n->f["e"] = parse_unary(); return n;
+        }
         if (at("-")) {
             Tok t = advance();
             Node* n = new_node("unary", t.line); n->op = "-"; n->f["e"] = parse_unary(); return n;

@@ -100,7 +100,7 @@ inline bool Gen::_is_temp_container(Node* node) {
                     return checker->funcs.count(target.second + "." + fn->name) > 0;
                 }
                 Ty* ot = deref(node_ty(obj));
-                if (ot->kind == "class") return checker->classes[ot->cls]->methods.count(fn->name) > 0;
+                if (ot->kind == "class") return checker->_lookup_method(ot->cls, fn->name).second != nullptr;
                 return false;
             }
             return false;
@@ -114,7 +114,7 @@ inline bool Gen::_is_temp_container(Node* node) {
                 return checker->funcs.count(target.second + "." + node->name) > 0;
             }
             Ty* ot = deref(node_ty(obj));
-            if (ot->kind == "class") return checker->classes[ot->cls]->methods.count(node->name) > 0;
+            if (ot->kind == "class") return checker->_lookup_method(ot->cls, node->name).second != nullptr;
             if (ot->kind == "trait") return checker->traits[ot->cls].methods.count(node->name) > 0;
             return false;
         }
@@ -150,6 +150,14 @@ inline std::string Gen::_promote(const std::string& code, Ty* from_ty, Ty* to_ty
         return "((int64_t)(" + code + "))";
     return code;
 }
+inline std::string Gen::_cast_class(const std::string& code, Ty* from_ty, Ty* to_ty) {
+    if (!from_ty || !to_ty) return code;
+    Ty* f = deref(from_ty);
+    Ty* t = deref(to_ty);
+    if (f->kind == "class" && t->kind == "class" && f->cls != t->cls)
+        return "((" + c_type(t) + ")(" + code + "))";
+    return code;
+}
 inline std::string Gen::_emit_call(const std::string& callee, std::vector<std::string> prefix_codes,
                                    std::vector<Node*>& args, std::vector<Ty*>& param_tys, Ty* ret_ty) {
     std::vector<std::string> codes = prefix_codes;
@@ -176,7 +184,7 @@ inline std::string Gen::_emit_call(const std::string& callee, std::vector<std::s
         } else if (pty && deref(pty)->kind == "str" && !_is_temp_str(a)) {
             codes.push_back("pv_str_retain(" + ac + ")");
         } else {
-            codes.push_back(ac);
+            codes.push_back(pty ? _cast_class(ac, at, pty) : ac);
         }
     }
     std::string call = callee + "(" + join_strs(codes, ", ") + ")";

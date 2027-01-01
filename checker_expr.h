@@ -264,6 +264,10 @@ inline Ty* Checker::check_expr(Node* e) {
         unify(rt->elem, et->elem, e->line, "'?' Ok type does not match the function Result type");
         unify(rt->val, et->val, e->line, "'?' Err type does not match the function Result type");
         result = et->elem;
+    } else if (k == "await") {
+        Ty* et = deref(check_expr(e->f["e"]));
+        if (et->kind != "task") throw PvError("'await' requires a task value (call an async function first)", e->line);
+        result = et->elem;
     } else if (k == "binop") {
         Ty* lt = check_expr(e->f["l"]);
         Ty* rt = check_expr(e->f["r"]);

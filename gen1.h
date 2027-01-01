@@ -13,6 +13,7 @@ struct Gen {
     std::map<std::string, Ty*> vec_types;
     std::map<std::string, Ty*> map_types;
     std::map<std::string, Ty*> result_types;
+    std::map<std::string, Ty*> task_types;
     int counter = 0;
     std::string cur_prefix;
     std::map<std::string, std::pair<std::string,std::string>> cur_aliases;
@@ -55,10 +56,14 @@ struct Gen {
             result_types[type_key(t)] = t;
             _add_type(t->elem);
             _add_type(t->val);
+        } else if (t->kind == "task") {
+            task_types[type_key(t)] = t;
+            _add_type(t->elem);
         }
     }
     // gen4/gen5 out-of-line methods
     std::string _clone_if(const std::string& code, Ty* ty);
+    std::string _cast_class(const std::string& code, Ty* from_ty, Ty* to_ty);
     bool _body_may_mutate(std::vector<Node*>& body, const std::string& target);
     bool _is_temp_str(Node* node);
     std::string _retain_if_borrowed_str(const std::string& code, Ty* ty, Node* node);
@@ -93,6 +98,7 @@ struct Gen {
     std::string vec_helper_defs();
     std::string map_helper_defs();
     std::string result_helper_defs();
+    std::string task_helper_defs();
     std::string split_join_defs();
     std::string class_helper_defs();
     std::string enum_helper_defs();
@@ -229,6 +235,17 @@ struct Gen {
         std::sort(results.begin(), results.end(), [](Ty* a, Ty* b){ return type_depth(a) < type_depth(b); });
         for (auto* rt : results)
             lines.push_back("typedef struct { int64_t tag; union { " + c_type(rt->elem) + " ok; " + c_type(rt->val) + " err; } u; } " + result_type_name(rt) + ";");
+        for (auto& kv : checker->funcs) {
+            auto* fd = kv.second->node;
+            if (!fd->is_async) continue;
+            std::string san = san_name(kv.first);
+            std::string fields;
+            for (size_t i = 0; i < kv.second->sig_p.size(); i++) fields += c_type(kv.second->sig_p[i]) + " p" + std::to_string(i) + ";";
+            fields += deref(kv.second->sig_r)->kind == "void" ? " int _pv_unused;" : " " + c_type(kv.second->sig_r) + " result;";
+            fields += " volatile int done;";
+            lines.push_back("typedef struct { " + fields + " } PvTaskBox_" + san + ";");
+            lines.push_back("typedef struct { PvTaskBox_" + san + "* box; int64_t tid; } PvTask_" + san + ";");
+        }
         std::vector<std::string> class_quals;
         for (auto& kv : checker->classes) class_quals.push_back(kv.first);
         std::sort(class_quals.begin(), class_quals.end());
@@ -298,6 +315,14 @@ struct Gen {
                 lines.push_back("static inline double " + pre + "min(" + vtname + ");");
                 lines.push_back("static inline double " + pre + "max(" + vtname + ");");
                 lines.push_back("static inline double " + pre + "mean(" + vtname + ");");
+                lines.push_back("static inline " + vtname + " " + pre + "vadd(" + vtname + ", " + vtname + ");");
+                lines.push_back("static inline " + vtname + " " + pre + "vmul(" + vtname + ", " + vtname + ");");
+                lines.push_back("static inline " + vtname + " " + pre + "vadd_scalar(" + vtname + ", double);");
+                lines.push_back("static inline " + vtname + " " + pre + "vmul_scalar(" + vtname + ", double);");
+                lines.push_back("static inline double " + pre + "vdot(" + vtname + ", " + vtname + ");");
+                lines.push_back("static inline double " + pre + "vsum(" + vtname + ");");
+                lines.push_back("static inline double " + pre + "vmin(" + vtname + ");");
+                lines.push_back("static inline double " + pre + "vmax(" + vtname + ");");
             }
             if (et->kind == "int" || et->kind == "float" || et->kind == "bool" || et->kind == "str") {
                 lines.push_back("static inline " + vtname + " " + pre + "sort(" + vtname + ");");
@@ -340,6 +365,15 @@ struct Gen {
             lines.push_back("static inline int " + rpre + "eq(" + rtname + ", " + rtname + ");");
             lines.push_back("static void pv_print_" + suffix(rt) + "(" + rtname + ");");
             lines.push_back("static PvStr pv_tostr_" + suffix(rt) + "(" + rtname + ");");
+        }
+        for (auto& kv : checker->funcs) {
+            auto* fd = kv.second->node;
+            if (!fd->is_async) continue;
+            std::string san = san_name(kv.first);
+            std::string ps;
+            for (size_t i = 0; i < kv.second->sig_p.size(); i++) { if (i) ps += ", "; ps += _param_ctype(kv.second->sig_p[i]) + " v_p" + std::to_string(i); }
+            lines.push_back("static void* pv_task_thread_" + san + "(void*);");
+            lines.push_back("static PvTask_" + san + " pv_task_spawn_" + san + "(" + (ps.empty() ? std::string("void") : ps) + ");");
         }
         for (auto& qual : class_quals) {
             auto* ci = checker->classes[qual];

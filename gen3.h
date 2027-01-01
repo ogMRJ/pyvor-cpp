@@ -117,6 +117,53 @@ inline std::string Gen::map_helper_defs() {
     return s;
 }
 
+inline std::string Gen::task_helper_defs() {
+    std::vector<std::string> out;
+    for (auto& kv : checker->funcs) {
+        auto* fd = kv.second->node;
+        if (!fd->is_async) continue;
+        std::string qual = kv.first;
+        std::string san = san_name(qual);
+        auto& sigp = kv.second->sig_p;
+        Ty* ret = kv.second->sig_r;
+        std::string callargs;
+        for (size_t i = 0; i < sigp.size(); i++) { if (i) callargs += ", "; callargs += "b->p" + std::to_string(i); }
+        std::string real = fd->cname;
+        if (deref(ret)->kind == "void") {
+            out.push_back("static void* pv_task_thread_" + san + "(void* data) {\n"
+                "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)((PvThrBox*)data)->data;\n"
+                "    (void)" + real + "(" + callargs + ");\n"
+                "    b->done = 1;\n"
+                "    return NULL;\n}");
+        } else {
+            out.push_back("static void* pv_task_thread_" + san + "(void* data) {\n"
+                "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)((PvThrBox*)data)->data;\n"
+                "    b->result = " + real + "(" + callargs + ");\n"
+                "    b->done = 1;\n"
+                "    return NULL;\n}");
+        }
+        std::string ps;
+        for (size_t i = 0; i < sigp.size(); i++) { if (i) ps += ", "; ps += _param_ctype(sigp[i]) + " v_p" + std::to_string(i); }
+        std::string assigns;
+        for (size_t i = 0; i < sigp.size(); i++) assigns += "    b->p" + std::to_string(i) + " = v_p" + std::to_string(i) + ";\n";
+        std::string wasi_call = deref(ret)->kind == "void" ? "(void)" + real + "(" + callargs + ");" : "b->result = " + real + "(" + callargs + ");";
+        out.push_back("static PvTask_" + san + " pv_task_spawn_" + san + "(" + (ps.empty() ? std::string("void") : ps) + ") {\n"
+            "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)malloc(sizeof(PvTaskBox_" + san + "));\n"
+            + assigns +
+            "    b->done = 0;\n"
+            "#ifndef __wasi__\n"
+            "    PvTask_" + san + " t; t.box = b; t.tid = pv_thread_start(pv_task_thread_" + san + ", b); return t;\n"
+            "#else\n"
+            "    " + wasi_call + "\n"
+            "    b->done = 1;\n"
+            "    PvTask_" + san + " t; t.box = b; t.tid = -1; return t;\n"
+            "#endif\n}");
+    }
+    std::string s;
+    for (auto& x : out) { s += x; s += "\n"; }
+    return s;
+}
+
 inline std::string Gen::result_helper_defs() {
     std::vector<std::string> out;
     std::vector<Ty*> results;
