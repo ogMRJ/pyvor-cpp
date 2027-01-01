@@ -47,6 +47,7 @@ static std::string show_ty(Ty* t) {
     if (!d || d->kind == "var") return "unknown";
     if (d->kind == "list") return "list[" + show_ty(d->elem) + "]";
     if (d->kind == "dict") return "dict[" + show_ty(d->elem) + ", " + show_ty(d->val) + "]";
+    if (d->kind == "result") return "Result[" + show_ty(d->elem) + ", " + show_ty(d->val) + "]";
     if (d->kind == "class" || d->kind == "enum" || d->kind == "trait") {
         std::string c = d->cls;
         auto pos = c.rfind('.');
@@ -63,6 +64,7 @@ static Ty* resolve_ty(Ty* t, const std::string& fallback = "int") {
     if (!d || d->kind == "var") return Tnew(fallback);
     if (d->kind == "list") return Tnew("list", resolve_ty(d->elem, fallback));
     if (d->kind == "dict") return Tnew("dict", resolve_ty(d->elem, fallback), resolve_ty(d->val, fallback));
+    if (d->kind == "result") return Tnew("result", resolve_ty(d->elem, fallback), resolve_ty(d->val, fallback));
     if (d->kind == "class") return Tnew("class", nullptr, nullptr, d->cls);
     if (d->kind == "enum") return Tnew("enum", nullptr, nullptr, d->cls);
     if (d->kind == "trait") return Tnew("trait", nullptr, nullptr, d->cls);
@@ -74,6 +76,7 @@ static Ty* copy_ty(Ty* t) {
     if (!d || d->kind == "var") return Tnew("var");
     if (d->kind == "list") return Tnew("list", copy_ty(d->elem));
     if (d->kind == "dict") return Tnew("dict", copy_ty(d->elem), copy_ty(d->val));
+    if (d->kind == "result") return Tnew("result", copy_ty(d->elem), copy_ty(d->val));
     if (d->kind == "class" || d->kind == "enum" || d->kind == "trait" || d->kind == "tparam")
         return Tnew(d->kind, nullptr, nullptr, d->cls);
     return Tnew(d->kind);
@@ -92,6 +95,7 @@ static std::string suffix(Ty* t) {
     if (d->kind == "str") return "str";
     if (d->kind == "list") return "vec_" + suffix(d->elem);
     if (d->kind == "dict") return "map_" + suffix(d->elem) + "_" + suffix(d->val);
+    if (d->kind == "result") return "result_" + suffix(d->elem) + "_" + suffix(d->val);
     if (d->kind == "class") return "cls_" + san_name(d->cls.empty() ? "anon" : d->cls);
     if (d->kind == "enum") return "enum_" + san_name(d->cls.empty() ? "anon" : d->cls);
     if (d->kind == "trait") return "trait_" + san_name(d->cls.empty() ? "anon" : d->cls);
@@ -102,6 +106,8 @@ static std::string suffix(Ty* t) {
 static std::string cls_struct(const std::string& qual) { return "PvCls_" + san_name(qual); }
 static std::string map_type_name(Ty* t) { return "PvMap_" + suffix(t->elem) + "_" + suffix(t->val); }
 static std::string map_prefix(Ty* t) { return "pv_map_" + suffix(t->elem) + "_" + suffix(t->val) + "_"; }
+static std::string result_type_name(Ty* t) { return "PvResult_" + suffix(t->elem) + "_" + suffix(t->val); }
+static std::string result_prefix(Ty* t) { return "pv_result_" + suffix(t->elem) + "_" + suffix(t->val) + "_"; }
 static std::string vec_prefix(Ty* elem) { return "pv_vec_" + suffix(elem) + "_"; }
 static std::string c_type(Ty* t) {
     Ty* d = deref(t);
@@ -112,6 +118,7 @@ static std::string c_type(Ty* t) {
     if (d->kind == "str") return "PvStr";
     if (d->kind == "list") return "PvVec_" + suffix(d->elem);
     if (d->kind == "dict") return map_type_name(d);
+    if (d->kind == "result") return result_type_name(d);
     if (d->kind == "class") return cls_struct(d->cls.empty() ? "anon" : d->cls) + "*";
     if (d->kind == "enum") return "PvEnum_" + san_name(d->cls.empty() ? "anon" : d->cls);
     if (d->kind == "trait") return "PvTrait_" + san_name(d->cls.empty() ? "anon" : d->cls);
@@ -144,6 +151,7 @@ static std::string zero_expr(Ty* t) {
     if (d->kind == "str") return "((PvStr){0,0})";
     if (d->kind == "list") return "((" + c_type(d) + "){0,0,0})";
     if (d->kind == "dict") return "((" + c_type(d) + "){0,0,0,0,0})";
+    if (d->kind == "result") return "((" + c_type(d) + "){0})";
     if (d->kind == "builder") return "((PvBuilder){0,0,0})";
     if (d->kind == "enum") return "((" + c_type(d) + "){0})";
     if (d->kind == "trait") return "((" + c_type(d) + "){0,0})";
@@ -155,6 +163,7 @@ static std::string type_key(Ty* t) {
     if (!d) return "void";
     if (d->kind == "list") return "list[" + type_key(d->elem) + "]";
     if (d->kind == "dict") return "dict[" + type_key(d->elem) + "," + type_key(d->val) + "]";
+    if (d->kind == "result") return "result[" + type_key(d->elem) + "," + type_key(d->val) + "]";
     if (d->kind == "class" || d->kind == "enum" || d->kind == "trait") return d->kind + ":" + d->cls;
     return d->kind;
 }
@@ -163,6 +172,7 @@ static int type_depth(Ty* t) {
     if (!d) return 0;
     if (d->kind == "list") return 1 + type_depth(d->elem);
     if (d->kind == "dict") return 1 + std::max(type_depth(d->elem), type_depth(d->val));
+    if (d->kind == "result") return 1 + std::max(type_depth(d->elem), type_depth(d->val));
     return 0;
 }
 static const std::vector<std::string> MODULES = {

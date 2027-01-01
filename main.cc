@@ -468,15 +468,190 @@ static std::string json_find_string(const std::string& s, const std::string& key
     i++;
     std::string out;
     while (i < s.size() && s[i] != '"') {
-        if (s[i] == '\\' && i + 1 < s.size()) { i++; out += s[i]; }
-        else out += s[i];
-        i++;
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char esc = s[i + 1];
+            i += 2;
+            switch (esc) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'u': {
+                    if (i + 4 <= s.size()) {
+                        unsigned int cp = 0;
+                        for (int kk = 0; kk < 4; kk++) {
+                            char h = s[i + kk];
+                            cp <<= 4;
+                            cp += (h >= '0' && h <= '9') ? (unsigned int)(h - '0') : (h >= 'a' && h <= 'f') ? (unsigned int)(h - 'a' + 10) : (h >= 'A' && h <= 'F') ? (unsigned int)(h - 'A' + 10) : 0;
+                        }
+                        i += 4;
+                        if (cp < 0x80) out += (char)cp;
+                        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+                        else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                    }
+                    break;
+                }
+                default: out += esc; break;
+            }
+        } else {
+            out += s[i];
+            i++;
+        }
     }
     return out;
 }
+static const std::vector<std::string> LSP_KEYWORDS = {"def","return","if","elif","else","while","for","in","break","continue","pass","and","or","not","import","class","needs","enum","trait","impl","extern","match","case","as","try","except"};
+static std::map<std::string, std::string> lsp_builtins_map() {
+    return {
+        {"print", "```pyvor\nprint(...)\n```\n\nWrites values separated by spaces, then a newline."},
+        {"len", "```pyvor\nlen(x) -> int\n```\n\nLength of a str, list, or dict."},
+        {"int", "```pyvor\nint(x) -> int\n```\n\nConvert a str/float/bool to int."},
+        {"float", "```pyvor\nfloat(x) -> float\n```\n\nConvert a str/int to float."},
+        {"bool", "```pyvor\nbool(x) -> bool\n```\n\nTruthiness of a value (nonempty containers, nonzero numbers, Ok results)."},
+        {"str", "```pyvor\nstr(x) -> str\n```\n\nText representation of a value."},
+        {"input", "```pyvor\ninput(prompt?) -> str\n```\n\nRead one line from stdin (prompt printed first if given)."},
+        {"range", "```pyvor\nrange(stop) / range(start, stop[, step])\n```\n\nInteger ranges, mainly in for loops."},
+        {"flush", "```pyvor\nflush()\n```\n\nFlush stdout."},
+        {"abs", "```pyvor\nabs(x) -> int | float\n```\n\nAbsolute value."},
+        {"assert", "```pyvor\nassert(cond[, message])\n```\n\nAbort with message when cond is false (catchable as Assert)."},
+        {"assert_eq", "```pyvor\nassert_eq(a, b)\n```\n\nAbort unless a == b."},
+        {"assert_ne", "```pyvor\nassert_ne(a, b)\n```\n\nAbort unless a != b."},
+        {"Ok", "```pyvor\nOk(value) -> Result[T, E]\n```\n\nSuccess case of Result[T, E]."},
+        {"Err", "```pyvor\nErr(error) -> Result[T, E]\n```\n\nFailure case of Result[T, E]."},
+    };
+}
+static std::map<std::string, std::vector<std::string>> lsp_module_funcs_map() {
+    return {
+        {"math", {"sqrt","sin","cos","tan","exp","log","pow","floor","ceil","abs","min","max","sum_ints","sum_floats","mean_floats","min_ints","max_ints","min_floats","max_floats"}},
+        {"random", {"seed","randint","randbelow","randfloat"}},
+        {"time", {"now","clock","sleep"}},
+        {"os", {"getenv","setenv","cwd","system","exit","args"}},
+        {"fs", {"read_text","write_text","exists"}},
+        {"json", {"encode_str","encode_int","encode_float","encode_bool","encode_str_list"}},
+        {"base64", {"encode","decode"}},
+        {"text", {"repeat","reverse","contains","starts_with","ends_with","count","builder","push","build","size"}},
+        {"sort", {"sort_ints","sort_floats","sort_strs","sort_bools"}},
+        {"search", {"binary_ints","binary_floats","contains_int","contains_str","index_of_int","index_of_str"}},
+        {"bits", {"band","bor","bxor","shl","shr","bnot","popcount"}},
+        {"hash", {"fnv1a"}},
+        {"log", {"info","warn","error"}},
+        {"http", {"get","status"}},
+        {"net", {"listen","accept","read","write","close"}},
+        {"thread", {"spawn","join","done"}},
+    };
+}
+static std::vector<std::string> lsp_generic_methods() {
+    return {"append","pop","insert","remove","index","count","reserve","get","contains","keys","values","set","upper","lower","strip","replace","split","join","is_ok","is_err","ok","err","unwrap_or"};
+}
+static std::vector<std::string> lsp_split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::string cur;
+    for (char c : text) {
+        if (c == '\n') { lines.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    lines.push_back(cur);
+    return lines;
+}
+static std::string lsp_word_at(const std::string& text, int line_no, int ch, std::string& before) {
+    auto lines = lsp_split_lines(text);
+    before = "";
+    if (line_no < 0 || line_no >= (int)lines.size()) return "";
+    std::string s = lines[line_no];
+    if (ch < 0) ch = 0;
+    if (ch > (int)s.size()) ch = (int)s.size();
+    before = s.substr(0, (size_t)ch);
+    int a = ch;
+    while (a > 0 && (std::isalnum((unsigned char)s[a - 1]) || s[a - 1] == '_')) a--;
+    int b = ch;
+    while (b < (int)s.size() && (std::isalnum((unsigned char)s[b]) || s[b] == '_')) b++;
+    return s.substr((size_t)a, (size_t)(b - a));
+}
+static std::vector<std::tuple<std::string, std::string, std::string>> lsp_user_defs(const std::string& text) {
+    std::vector<std::tuple<std::string, std::string, std::string>> out;
+    static const std::vector<std::pair<std::string, std::string>> PREFIXES = {{"def ", "def"}, {"class ", "class"}, {"enum ", "enum"}, {"trait ", "trait"}, {"extern fn ", "def"}};
+    for (auto& raw : lsp_split_lines(text)) {
+        size_t start = raw.find_first_not_of(" \t");
+        if (start == std::string::npos) continue;
+        std::string t = raw.substr(start);
+        for (auto& pr : PREFIXES) {
+            if (t.rfind(pr.first, 0) == 0) {
+                std::string rest = t.substr(pr.first.size());
+                size_t i = 0;
+                while (i < rest.size() && rest[i] == ' ') i++;
+                size_t j = i;
+                while (j < rest.size() && (std::isalnum((unsigned char)rest[j]) || rest[j] == '_')) j++;
+                if (j > i) out.push_back({rest.substr(i, j - i), pr.second, trim_str(t).substr(0, 160)});
+                break;
+            }
+        }
+    }
+    return out;
+}
+static std::string lsp_hover_json(const std::string& text, int line_no, int ch) {
+    std::string before;
+    std::string word = lsp_word_at(text, line_no, ch, before);
+    if (word.empty()) return "null";
+    for (auto& d : lsp_user_defs(text)) {
+        if (std::get<0>(d) == word)
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + json_escape("```pyvor\n" + std::get<2>(d) + "\n```") + "\"}}";
+    }
+    auto builtins = lsp_builtins_map();
+    auto bit = builtins.find(word);
+    if (bit != builtins.end())
+        return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + json_escape(bit->second) + "\"}}";
+    for (auto& m : MODULES)
+        if (m == word)
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + json_escape("Pyvor built-in module `" + word + "`. Import with `import " + word + "`.") + "\"}}";
+    for (auto& kw : LSP_KEYWORDS)
+        if (kw == word)
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + json_escape("Pyvor keyword `" + word + "`.") + "\"}}";
+    return "null";
+}
+static std::string lsp_completion_json(const std::string& text, int line_no, int ch) {
+    std::string before;
+    lsp_word_at(text, line_no, ch, before);
+    std::string out = "[";
+    bool first = true;
+    auto add = [&](const std::string& label, int kind, const std::string& detail) {
+        if (!first) out += ",";
+        first = false;
+        out += "{\"label\":\"" + json_escape(label) + "\",\"kind\":" + std::to_string(kind) + ",\"detail\":\"" + json_escape(detail) + "\"}";
+    };
+    std::string recv;
+    {
+        int i = (int)before.size() - 1;
+        while (i >= 0 && (std::isalnum((unsigned char)before[i]) || before[i] == '_')) i--;
+        if (i >= 0 && before[i] == '.') {
+            int j = i - 1;
+            while (j >= 0 && (std::isalnum((unsigned char)before[j]) || before[j] == '_')) j--;
+            if (j < i - 1) recv = before.substr((size_t)j + 1, (size_t)(i - j - 1));
+        }
+    }
+    if (!recv.empty()) {
+        auto mf = lsp_module_funcs_map();
+        auto it = mf.find(recv);
+        if (it != mf.end()) {
+            for (auto& f : it->second) add(f, 3, recv + "." + f);
+        } else {
+            for (auto& f : lsp_generic_methods()) add(f, 2, "method");
+        }
+        out += "]";
+        return out;
+    }
+    for (auto& kw : LSP_KEYWORDS) add(kw, 14, "keyword");
+    for (auto& kv : lsp_builtins_map()) add(kv.first, 3, "built-in");
+    for (auto& m : MODULES) add(m, 9, "built-in module");
+    for (auto& d : lsp_user_defs(text)) add(std::get<0>(d), std::get<1>(d) == "def" ? 3 : 7, std::get<2>(d));
+    out += "]";
+    return out;
+}
+
 static int cmd_lsp(const std::vector<std::string>& args) {
     (void)args;
     bool shutdown_seen = false;
+    std::map<std::string, std::string> docs;
     auto send = [](const std::string& body) {
         std::string header = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
         fwrite(header.data(), 1, header.size(), stdout);
@@ -547,7 +722,7 @@ static int cmd_lsp(const std::vector<std::string>& args) {
             continue;
         }
         if (method == "initialize") {
-            if (has_id) send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"pyvor-lsp\",\"version\":\"" + std::string(VERSION_STR) + "\"}}}");
+            if (has_id) send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"pyvor-lsp\",\"version\":\"" + std::string(VERSION_STR) + "\"}}}");
             continue;
         }
         if (method == "textDocument/didOpen" || method == "textDocument/didChange") {
@@ -563,6 +738,7 @@ static int cmd_lsp(const std::vector<std::string>& args) {
                     text = json_find_string(sub, "text");
                 }
             }
+            docs[uri] = text;
             auto diags = lsp_diagnostics(text);
             std::string dstr = "[";
             for (size_t i = 0; i < diags.size(); i++) {
@@ -575,7 +751,24 @@ static int cmd_lsp(const std::vector<std::string>& args) {
         }
         if (method == "textDocument/didClose") {
             std::string uri = json_find_string(body, "uri");
+            docs.erase(uri);
             send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + json_escape(uri) + "\",\"diagnostics\":[]}}");
+            continue;
+        }
+        if (method == "textDocument/hover" || method == "textDocument/completion") {
+            std::string uri = json_find_string(body, "uri");
+            auto parse_pos = [&](const char* key) -> int {
+                std::string pat = std::string("\"") + key + "\"";
+                auto p = body.find(pat);
+                if (p == std::string::npos) return 0;
+                auto c = body.find(':', p + pat.size());
+                if (c == std::string::npos) return 0;
+                try { return std::stoi(trim_str(body.substr(c + 1, 12))); } catch (...) { return 0; }
+            };
+            int ln = parse_pos("line"), ch = parse_pos("character");
+            std::string text = docs.count(uri) ? docs[uri] : "";
+            std::string result = method == "textDocument/hover" ? lsp_hover_json(text, ln, ch) : lsp_completion_json(text, ln, ch);
+            if (has_id) send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":" + result + "}");
             continue;
         }
         if (method == "initialized") continue;

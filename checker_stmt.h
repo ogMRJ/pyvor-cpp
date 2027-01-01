@@ -1,9 +1,63 @@
 #pragma once
 #include "checker_prog.h"
 
+inline std::vector<std::tuple<std::string, Ty*, Node*>> Checker::_effective_fields(const std::string& qual, std::set<std::string> seen) {
+    auto* cinfo = classes[qual];
+    if (cinfo->fields_ready) return cinfo->fields;
+    if (seen.count(qual)) {
+        std::string shortname = qual.substr(qual.rfind('.') + 1);
+        throw PvError("cyclic class inheritance involving '" + shortname + "'", cinfo->node->line);
+    }
+    seen.insert(qual);
+    std::vector<std::tuple<std::string, Ty*, Node*>> fields;
+    if (!cinfo->base.empty()) fields = _effective_fields(cinfo->base, seen);
+    std::set<std::string> inherited;
+    bool seen_default = false;
+    for (auto& f : fields) {
+        inherited.insert(std::get<0>(f));
+        if (std::get<2>(f)) seen_default = true;
+    }
+    for (auto& f : cinfo->own_fields) {
+        std::string fname = std::get<0>(f);
+        if (inherited.count(fname))
+            throw PvError("field '" + fname + "' is already defined in a base class of '" + qual.substr(qual.rfind('.') + 1) + "'", cinfo->node->line);
+        if (!std::get<2>(f) && seen_default)
+            throw PvError("fields with defaults must come last in a class (including inherited fields)", cinfo->node->line);
+        if (std::get<2>(f)) seen_default = true;
+        fields.push_back(f);
+        inherited.insert(fname);
+    }
+    cinfo->fields = fields;
+    cinfo->fields_ready = true;
+    return fields;
+}
+
+inline std::pair<std::string, FuncInfo*> Checker::_lookup_method(const std::string& qual0, const std::string& name) {
+    std::string qual = qual0;
+    std::set<std::string> seen;
+    while (!qual.empty() && !seen.count(qual)) {
+        seen.insert(qual);
+        auto it = classes.find(qual);
+        if (it == classes.end()) break;
+        auto mit = it->second->methods.find(name);
+        if (mit != it->second->methods.end()) return {qual, mit->second};
+        qual = it->second->base;
+    }
+    return {"", nullptr};
+}
+
 inline void Checker::_register_class_fields(Node* node) {
     std::string qual = node->qualname;
     auto* cinfo = classes[qual];
+    if (!node->name2.empty()) {
+        if (!node->strs.empty()) throw PvError("generic classes cannot inherit yet", node->line);
+        std::set<std::string> cnames;
+        for (auto& kv : classes) cnames.insert(kv.first);
+        std::string bq = _resolve_named(node->name2, cnames);
+        if (bq.empty()) throw PvError("unknown base class '" + node->name2 + "'", node->line);
+        if (bq == qual) throw PvError("a class cannot inherit from itself", node->line);
+        cinfo->base = bq;
+    }
     std::vector<std::tuple<std::string,Ty*,Node*>> fields;
     std::map<std::string, FuncInfo*> methods;
     bool seen_default = false;
@@ -34,7 +88,7 @@ inline void Checker::_register_class_fields(Node* node) {
             methods[mname] = fi;
         }
     }
-    cinfo->fields = fields;
+    cinfo->own_fields = fields;
     cinfo->methods = methods;
 }
 
@@ -312,8 +366,8 @@ inline Ty* Checker::_binop_type(const std::string& op, Ty* lt, Ty* rt, int line)
     if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
         if (dl->kind == "void" || dr->kind == "void")
             throw PvError("cannot compare a value with no result", line);
-        if (dl->kind == "list" || dl->kind == "dict" || dl->kind == "class" || dl->kind == "enum" ||
-            dr->kind == "list" || dr->kind == "dict" || dr->kind == "class" || dr->kind == "enum") {
+        if (dl->kind == "list" || dl->kind == "dict" || dl->kind == "class" || dl->kind == "enum" || dl->kind == "result" ||
+            dr->kind == "list" || dr->kind == "dict" || dr->kind == "class" || dr->kind == "enum" || dr->kind == "result") {
             if (op != "==" && op != "!=")
                 throw PvError(show_ty(lt) + " values only support == and != comparisons", line);
             unify(lt, rt, line, "comparison of different types");

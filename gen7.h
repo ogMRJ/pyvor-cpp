@@ -178,6 +178,13 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
             return {"pv_neg_i64(" + pr.first + ")", pr.second};
         return {"(-(" + pr.first + "))", pr.second};
     }
+    if (k == "tryop") {
+        Ty* rt = node_ty(e->f["e"]);
+        std::string pre = result_prefix(rt);
+        std::string tmp = fresh("r");
+        auto ec_pr = gen_expr(e->f["e"]);
+        return {"({ " + c_type(rt) + " " + tmp + " = " + ec_pr.first + "; if (!" + pre + "is_ok(" + tmp + ")) return " + tmp + "; " + tmp + ".u.ok; })", rt->elem};
+    }
     if (k == "binop") return gen_binop_expr(e);
     if (k == "slice") {
         auto oc_pr = gen_expr(e->f["obj"]);

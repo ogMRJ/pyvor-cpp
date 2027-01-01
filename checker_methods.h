@@ -49,15 +49,22 @@ inline Ty* Checker::_check_method(Node* e) {
             unify(copy_ty(it->second.first[i]), check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
         return copy_ty(it->second.second);
     }
+    if (ot->kind == "result") {
+        if (name == "is_ok" || name == "is_err") { arity(0); return Tnew("bool"); }
+        if (name == "ok") { arity(0); return ot->elem; }
+        if (name == "err") { arity(0); return ot->val; }
+        if (name == "unwrap_or") { arity(1); unify(ot->elem, check_expr(e->child[0]), line, "unwrap_or default type mismatch"); return ot->elem; }
+        throw PvError("unknown Result method '" + name + "' (supported: is_ok, is_err, ok, err, unwrap_or)", line);
+    }
     if (ot->kind == "class") {
-        auto& methods = classes[ot->cls]->methods;
-        auto it = methods.find(name);
-        if (it == methods.end()) throw PvError("class '" + show_ty(ot) + "' has no method '" + name + "'", line);
-        if (e->child.size() != it->second->param_tys.size())
-            throw PvError("method '" + name + "' takes " + std::to_string(it->second->param_tys.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
+        auto found = _lookup_method(ot->cls, name);
+        if (!found.second) throw PvError("class '" + show_ty(ot) + "' has no method '" + name + "'", line);
+        auto* minfo = found.second;
+        if (e->child.size() != minfo->param_tys.size())
+            throw PvError("method '" + name + "' takes " + std::to_string(minfo->param_tys.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
         for (size_t i = 0; i < e->child.size(); i++)
-            unify(it->second->param_tys[i], check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
-        return it->second->ret_ty;
+            unify(minfo->param_tys[i], check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
+        return minfo->ret_ty;
     }
     if (ot->kind == "dict") {
         if (name == "get") { arity(1); unify(ot->elem, check_expr(e->child[0]), line, "dict.get key type mismatch"); return ot->val; }
@@ -190,6 +197,13 @@ inline Ty* Checker::_check_call(Node* e) {
         if (at->kind == "float") return Tnew("float");
         if (at->kind == "int" || at->kind == "var") return Tnew("int");
         throw PvError("abs() argument must be int or float, got " + show_ty(at), line);
+    }
+    if (name == "Ok" || name == "Err") {
+        if (e->child.size() != 1) throw PvError(name + "() takes exactly 1 argument", line);
+        Ty* at = check_expr(e->child[0]);
+        if (deref(at)->kind == "void" || deref(at)->kind == "range") throw PvError(name + "() argument has no value", line);
+        if (name == "Ok") return Tnew("result", at, Tnew("var"));
+        return Tnew("result", Tnew("var"), at);
     }
     if (name == "print") {
         _require_cap("io", line, "print()");

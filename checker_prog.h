@@ -122,6 +122,23 @@ inline void Checker::check_program(std::vector<Node*> entry_stmts, std::vector<F
             }
         }
     }
+    // Resolve inheritance: effective fields + override validation
+    for (auto& kv : classes) _effective_fields(kv.first, {});
+    for (auto& kv : classes) {
+        auto* cinfo = kv.second;
+        if (cinfo->base.empty()) continue;
+        for (auto& mkv : cinfo->methods) {
+            auto found = _lookup_method(cinfo->base, mkv.first);
+            if (!found.second) continue;
+            auto* binfo = found.second;
+            auto* minfo = mkv.second;
+            if (binfo->param_tys.size() != minfo->param_tys.size())
+                throw PvError("override of '" + mkv.first + "' must take the same number of arguments as the base method", minfo->node->line);
+            for (size_t i = 0; i < binfo->param_tys.size(); i++)
+                unify(binfo->param_tys[i], minfo->param_tys[i], minfo->node->line, "override of '" + mkv.first + "' parameter type mismatch");
+            unify(binfo->ret_ty, minfo->ret_ty, minfo->node->line, "override of '" + mkv.first + "' return type mismatch");
+        }
+    }
     // impl registration
     {
         std::set<std::string> trait_names, class_names;

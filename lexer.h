@@ -13,7 +13,7 @@ struct Tok {
 static std::vector<Tok> lex_pyvor(const std::string& src) {
     static const std::vector<std::string> OPS = {
         "//=", "==", "!=", "<=", ">=", "//", "+=", "-=", "*=", "/=", "%=", "->",
-        "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", ",", ":", ".", "{", "}"};
+        "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", "[", "]", ",", ":", ".", "{", "}", "?"};
     static const std::map<char,char> ESCAPES = {{'n','\n'},{'t','\t'},{'r','\r'},{'\\','\\'},{'\'','\''},{'"','"'}};
     std::vector<Tok> toks;
     std::vector<int> stack = {0};

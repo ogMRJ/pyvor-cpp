@@ -214,13 +214,35 @@ inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
         std::string code = "({ " + join_strs(stmts, " ") + " })";
         return {code, ret_ty};
     }
+    if (deref(ot)->kind == "result") {
+        std::string pre = result_prefix(deref(ot));
+        if (name == "is_ok") return {pre + "is_ok(" + oc + ")", Tnew("bool")};
+        if (name == "is_err") return {"(!" + pre + "is_ok(" + oc + "))", Tnew("bool")};
+        if (name == "ok") return {pre + "unwrap_ok(" + oc + ")", deref(ot)->elem};
+        if (name == "err") return {pre + "unwrap_err(" + oc + ")", deref(ot)->val};
+        if (name == "unwrap_or") {
+            std::string tmp = fresh("r");
+            return {"({ " + c_type(deref(ot)) + " " + tmp + " = " + oc + "; " + tmp + ".tag ? " + tmp + ".u.ok : (" + arg_codes[0] + "); })", deref(ot)->elem};
+        }
+        throw PvError("codegen: unknown Result method '" + name + "'", e->line);
+    }
     if (deref(ot)->kind == "class") {
-        auto* cinfo = checker->classes[deref(ot)->cls];
-        auto mit = cinfo->methods.find(name);
-        if (mit == cinfo->methods.end()) throw PvError("codegen: class has no method '" + name + "'", e->line);
-        auto* mi = mit->second;
+        std::string owner;
+        FuncInfo* mi = nullptr;
+        std::string q = deref(ot)->cls;
+        std::set<std::string> seen_inh;
+        while (!q.empty() && !seen_inh.count(q)) {
+            seen_inh.insert(q);
+            auto cit = checker->classes.find(q);
+            if (cit == checker->classes.end()) break;
+            auto mit = cit->second->methods.find(name);
+            if (mit != cit->second->methods.end()) { owner = q; mi = mit->second; break; }
+            q = cit->second->base;
+        }
+        if (!mi) throw PvError("codegen: class has no method '" + name + "'", e->line);
         std::vector<Ty*> rest(mi->sig_p.begin() + (mi->sig_p.empty() ? 0 : 1), mi->sig_p.end());
-        return {_emit_call(mi->node->cname, {oc}, e->child, rest, mi->sig_r), mi->sig_r};
+        std::string self_code = owner == deref(ot)->cls ? oc : "((" + cls_struct(owner) + "*)(" + oc + "))";
+        return {_emit_call(mi->node->cname, {self_code}, e->child, rest, mi->sig_r), mi->sig_r};
     }
     if (deref(ot)->kind == "dict") {
         std::string pre = map_prefix(deref(ot));

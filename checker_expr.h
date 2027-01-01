@@ -255,6 +255,15 @@ inline Ty* Checker::check_expr(Node* e) {
                 throw PvError("unary '-' requires a numeric operand", e->line);
             result = et;
         }
+    } else if (k == "tryop") {
+        Ty* et = deref(check_expr(e->f["e"]));
+        if (et->kind != "result") throw PvError("'?' requires a Result value", e->line);
+        if (!cur_ret_ty) throw PvError("'?' may only be used inside a function returning Result[...]", e->line);
+        Ty* rt = deref(cur_ret_ty);
+        if (rt->kind != "result") throw PvError("'?' requires the enclosing function to return Result[...]", e->line);
+        unify(rt->elem, et->elem, e->line, "'?' Ok type does not match the function Result type");
+        unify(rt->val, et->val, e->line, "'?' Err type does not match the function Result type");
+        result = et->elem;
     } else if (k == "binop") {
         Ty* lt = check_expr(e->f["l"]);
         Ty* rt = check_expr(e->f["r"]);

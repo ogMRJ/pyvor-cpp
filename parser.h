@@ -60,6 +60,14 @@ struct Parser {
             expect("]");
             Ann* a = new_ann("dict"); a->a = kt; a->b = vt; return a;
         }
+        if (name == "Result") {
+            expect("[");
+            Ann* okt = parse_type();
+            expect(",");
+            Ann* errt = parse_type();
+            expect("]");
+            Ann* a = new_ann("result"); a->a = okt; a->b = errt; return a;
+        }
         if ((name == "int" || name == "float" || name == "bool" || name == "str" || name == "void") && !at(".")) {
             Ann* a = new_ann(name); a->parts = {name}; return a;
         }
@@ -331,6 +339,12 @@ struct Parser {
         Node* n = new_node("classdef", t.line);
         n->name = name.val;
         n->strs = parse_tparams_opt();
+        if (accept("(")) {
+            std::string base = expect_name("a base class name").val;
+            while (accept(".")) base += "." + expect_name("a base class name after '.'").val;
+            expect(")");
+            n->name2 = base;
+        }
         expect(":");
         if (!accept("\n")) throw PvError("class body must be an indented block", peek().line);
         if (peek().type != "INDENT") throw PvError("expected an indented class body", peek().line);
@@ -626,6 +640,11 @@ struct Parser {
                     n->f["obj"] = e; n->name = meth.val;
                     e = n;
                 }
+            } else if (at("?")) {
+                Tok qt = advance();
+                Node* n = new_node("tryop", qt.line);
+                n->f["e"] = e;
+                e = n;
             } else break;
         }
         return e;

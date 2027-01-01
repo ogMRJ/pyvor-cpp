@@ -17,3 +17,43 @@ jobs:
       - name: Regression suite with pyvorc
         working-directory: pyvor-src
         run: PYVOR=$GITHUB_WORKSPACE/pyvorc bash tests/run_regression.sh
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: ogMRJ/pyvor, path: pyvor-src}
+      - name: Build pyvorc
+        run: clang++ -std=c++17 -O2 -o pyvorc main.cc
+      - name: Smoke test on sibling examples
+        run: |
+          ./pyvorc check pyvor-src/examples/hello.pv
+          ./pyvorc build pyvor-src/examples/fibonacci.pv -o /tmp/fib_prog -O3
+          /tmp/fib_prog
+      - name: Regression suite with pyvorc
+        working-directory: pyvor-src
+        run: PYVOR=$GITHUB_WORKSPACE/pyvorc bash tests/run_regression.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: ogMRJ/pyvor, path: pyvor-src}
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+      - name: Build pyvorc
+        shell: msys2 {0}
+        run: g++ -std=c++17 -O2 -o pyvorc.exe main.cc
+      - name: Smoke test on sibling examples
+        shell: msys2 {0}
+        run: |
+          ./pyvorc.exe check pyvor-src/examples/hello.pv
+          ./pyvorc.exe build pyvor-src/examples/fibonacci.pv -o /tmp/fib_prog.exe -O3
+          /tmp/fib_prog.exe
+      - name: Regression suite with pyvorc
+        shell: msys2 {0}
+        run: |
+          export PYVOR=$PWD/pyvorc.exe
+          cd pyvor-src && bash tests/run_regression.sh

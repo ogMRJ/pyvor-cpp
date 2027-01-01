@@ -117,6 +117,31 @@ inline std::string Gen::map_helper_defs() {
     return s;
 }
 
+inline std::string Gen::result_helper_defs() {
+    std::vector<std::string> out;
+    std::vector<Ty*> results;
+    for (auto& kv : result_types) results.push_back(kv.second);
+    std::sort(results.begin(), results.end(), [](Ty* a, Ty* b){ return type_depth(a) < type_depth(b); });
+    for (auto* rt : results) {
+        std::string pre = result_prefix(rt), rtname = result_type_name(rt);
+        Ty* et = rt->elem;
+        Ty* vt = rt->val;
+        out.push_back("static inline " + rtname + " " + pre + "ok(" + c_type(et) + " v) { " + rtname + " r; r.tag = 1; r.u.ok = v; return r; }");
+        out.push_back("static inline " + rtname + " " + pre + "err(" + c_type(vt) + " v) { " + rtname + " r; r.tag = 0; r.u.err = v; return r; }");
+        out.push_back("static inline int " + pre + "is_ok(" + rtname + " r) { return r.tag != 0; }");
+        out.push_back("static inline " + c_type(et) + " " + pre + "unwrap_ok(" + rtname + " r) { if (!r.tag) pv_bounds_fail(\"ok() called on Err\"); return r.u.ok; }");
+        out.push_back("static inline " + c_type(vt) + " " + pre + "unwrap_err(" + rtname + " r) { if (r.tag) pv_bounds_fail(\"err() called on Ok\"); return r.u.err; }");
+        std::string okeq = _elem_eq("a.u.ok", "b.u.ok", et);
+        std::string erreq = _elem_eq("a.u.err", "b.u.err", vt);
+        out.push_back("static inline int " + pre + "eq(" + rtname + " a, " + rtname + " b) {\n    if (a.tag != b.tag) return 0;\n    return a.tag ? (" + okeq + ") : (" + erreq + ");\n}");
+        out.push_back("static void pv_print_" + suffix(rt) + "(" + rtname + " r) {\n    if (r.tag) { fputs(\"Ok(\", stdout); " + print_fn(et) + "(r.u.ok); } else { fputs(\"Err(\", stdout); " + print_fn(vt) + "(r.u.err); }\n    putchar(')');\n}");
+        out.push_back("static PvStr pv_tostr_" + suffix(rt) + "(" + rtname + " r) {\n    if (r.tag) return pv_scat(pv_slit(\"Ok(\"), pv_scat(" + tostr_fn(et) + "(r.u.ok), pv_slit(\")\")));\n    return pv_scat(pv_slit(\"Err(\"), pv_scat(" + tostr_fn(vt) + "(r.u.err), pv_slit(\")\")));\n}");
+    }
+    std::string s;
+    for (auto& x : out) { s += x; s += "\n"; }
+    return s;
+}
+
 inline std::string Gen::split_join_defs() {
     return R"PYVOR(
 static PvVec_str pv_ssplit(PvStr s, PvStr sep) {

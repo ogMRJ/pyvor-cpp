@@ -15,6 +15,9 @@ struct FuncInfo {
 struct ClassInfo {
     Node* node = nullptr;
     std::string prefix;
+    std::string base; // qualified base class name, empty if none
+    bool fields_ready = false;
+    std::vector<std::tuple<std::string, Ty*, Node*>> own_fields;
     std::vector<std::tuple<std::string, Ty*, Node*>> fields; // name, ty, default node or nullptr
     std::map<std::string, FuncInfo*> methods; // name -> info (node in methods)
     // concrete sigs after finalize
@@ -85,6 +88,7 @@ struct Checker {
             throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
         if (a->kind == "list") unify(a->elem, b->elem, line, ctx);
         else if (a->kind == "dict") { unify(a->elem, b->elem, line, ctx); unify(a->val, b->val, line, ctx); }
+        else if (a->kind == "result") { unify(a->elem, b->elem, line, ctx); unify(a->val, b->val, line, ctx); }
         else if ((a->kind == "class" || a->kind == "enum") && a->cls != b->cls)
             throw PvError(ctx + ": expected " + show_ty(a) + ", got " + show_ty(b), line);
         return a;
@@ -131,6 +135,7 @@ struct Checker {
         if (!ann) return Tnew("var");
         if (ann->kind == "list") return Tnew("list", _ann_ty(ann->a, line));
         if (ann->kind == "dict") return Tnew("dict", _ann_ty(ann->a, line), _ann_ty(ann->b, line));
+        if (ann->kind == "result") return Tnew("result", _ann_ty(ann->a, line), _ann_ty(ann->b, line));
         if (ann->kind == "class") {
             std::string name = ann->parts.empty() ? "" : ann->parts[0];
             auto sit = cur_subst.find(name);
@@ -278,6 +283,8 @@ struct Checker {
     // ---------- program ----------
     void check_program(std::vector<Node*> entry_stmts, std::vector<FileInfo*> in_files);
     void _register_class_fields(Node* node);
+    std::vector<std::tuple<std::string, Ty*, Node*>> _effective_fields(const std::string& qual, std::set<std::string> seen);
+    std::pair<std::string, FuncInfo*> _lookup_method(const std::string& qual, const std::string& name);
     void _check_function(Node* node);
     void _check_class_body(Node* node);
     Ty* _check_construct(const std::string& qual, std::vector<Node*>& args, int line, Node* call_node = nullptr);

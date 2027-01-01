@@ -12,6 +12,7 @@ struct Gen {
     std::set<std::string> thread_wrappers;
     std::map<std::string, Ty*> vec_types;
     std::map<std::string, Ty*> map_types;
+    std::map<std::string, Ty*> result_types;
     int counter = 0;
     std::string cur_prefix;
     std::map<std::string, std::pair<std::string,std::string>> cur_aliases;
@@ -50,6 +51,10 @@ struct Gen {
             _add_type(t->val);
             _add_type(Tnew("list", t->elem));
             _add_type(Tnew("list", t->val));
+        } else if (t->kind == "result") {
+            result_types[type_key(t)] = t;
+            _add_type(t->elem);
+            _add_type(t->val);
         }
     }
     // gen4/gen5 out-of-line methods
@@ -87,6 +92,7 @@ struct Gen {
     FuncInfo* _func_info(Node* fd);
     std::string vec_helper_defs();
     std::string map_helper_defs();
+    std::string result_helper_defs();
     std::string split_join_defs();
     std::string class_helper_defs();
     std::string enum_helper_defs();
@@ -218,6 +224,11 @@ struct Gen {
         std::sort(maps.begin(), maps.end(), [](Ty* a, Ty* b){ return type_depth(a) < type_depth(b); });
         for (auto* mt : maps)
             lines.push_back("typedef struct { " + c_type(mt->elem) + "* keys; " + c_type(mt->val) + "* vals; unsigned char* used; int64_t cap; int64_t n; } " + map_type_name(mt) + ";");
+        std::vector<Ty*> results;
+        for (auto& kv : result_types) results.push_back(kv.second);
+        std::sort(results.begin(), results.end(), [](Ty* a, Ty* b){ return type_depth(a) < type_depth(b); });
+        for (auto* rt : results)
+            lines.push_back("typedef struct { int64_t tag; union { " + c_type(rt->elem) + " ok; " + c_type(rt->val) + " err; } u; } " + result_type_name(rt) + ";");
         std::vector<std::string> class_quals;
         for (auto& kv : checker->classes) class_quals.push_back(kv.first);
         std::sort(class_quals.begin(), class_quals.end());
@@ -318,6 +329,17 @@ struct Gen {
             lines.push_back("static inline int " + mpre + "eq(" + mtname + ", " + mtname + ");");
             lines.push_back("static void pv_print_" + suffix(mt) + "(" + mtname + ");");
             lines.push_back("static PvStr pv_tostr_" + suffix(mt) + "(" + mtname + ");");
+        }
+        for (auto* rt : results) {
+            std::string rpre = result_prefix(rt), rtname = result_type_name(rt);
+            lines.push_back("static inline " + rtname + " " + rpre + "ok(" + c_type(rt->elem) + ");");
+            lines.push_back("static inline " + rtname + " " + rpre + "err(" + c_type(rt->val) + ");");
+            lines.push_back("static inline int " + rpre + "is_ok(" + rtname + ");");
+            lines.push_back("static inline " + c_type(rt->elem) + " " + rpre + "unwrap_ok(" + rtname + ");");
+            lines.push_back("static inline " + c_type(rt->val) + " " + rpre + "unwrap_err(" + rtname + ");");
+            lines.push_back("static inline int " + rpre + "eq(" + rtname + ", " + rtname + ");");
+            lines.push_back("static void pv_print_" + suffix(rt) + "(" + rtname + ");");
+            lines.push_back("static PvStr pv_tostr_" + suffix(rt) + "(" + rtname + ");");
         }
         for (auto& qual : class_quals) {
             auto* ci = checker->classes[qual];

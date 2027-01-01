@@ -691,6 +691,7 @@ inline std::string Gen::generate() {
     out += "\n";
     out += vec_helper_defs();
     out += map_helper_defs();
+    out += result_helper_defs();
     out += split_join_defs();
     out += class_helper_defs();
     out += enum_helper_defs();

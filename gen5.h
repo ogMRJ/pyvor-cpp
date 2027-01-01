@@ -24,6 +24,12 @@ inline std::pair<std::string,Ty*> Gen::gen_binop(const std::string& op, const st
             if (op == "!=") return {"(!" + eqfn + "(" + lc + ", " + rc + "))", Tnew("bool")};
             throw PvError("enums only support == and != comparisons", line);
         }
+        if (deref(lt)->kind == "result" && deref(rt)->kind == "result") {
+            std::string eq = result_prefix(deref(lt)) + "eq(" + lc + ", " + rc + ")";
+            if (op == "==") return {"(" + eq + ")", Tnew("bool")};
+            if (op == "!=") return {"(!(" + eq + "))", Tnew("bool")};
+            throw PvError("Results only support == and != comparisons", line);
+        }
         if (deref(lt)->kind == "list" && deref(rt)->kind == "list") {
             std::string eq = vec_prefix(deref(lt)->elem) + "eq(" + lc + ", " + rc + ")";
             if (op == "==") return {"(" + eq + ")", Tnew("bool")};
@@ -130,6 +136,11 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
     std::vector<Ty*> arg_tys;
     std::vector<std::string> arg_codes;
     for (auto* a : e->child) { auto pr = gen_expr(a); arg_codes.push_back(pr.first); arg_tys.push_back(pr.second); }
+    if (name == "Ok" || name == "Err") {
+        Ty* rt = node_ty(e);
+        std::string fn = result_prefix(rt) + (name == "Ok" ? "ok" : "err");
+        return {fn + "(" + _clone_if(arg_codes[0], arg_tys[0]) + ")", rt};
+    }
     if (name == "print") return {"0", Tnew("void")};
     if (name == "len") {
         Ty* at = arg_tys[0];
@@ -150,6 +161,7 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
         Ty* at = arg_tys[0];
         if (at->kind == "str" || at->kind == "list" || at->kind == "dict" || at->kind == "builder")
             return {"((" + arg_codes[0] + ").n != 0)", Tnew("bool")};
+        if (at->kind == "result") return {result_prefix(at) + "is_ok(" + arg_codes[0] + ")", Tnew("bool")};
         if (at->kind == "class") return {"((" + arg_codes[0] + ") != NULL)", Tnew("bool")};
         return {"((" + arg_codes[0] + ") != 0)", Tnew("bool")};
     }
