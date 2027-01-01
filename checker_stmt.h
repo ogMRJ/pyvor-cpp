@@ -50,11 +50,26 @@ inline void Checker::_register_class_fields(Node* node) {
     std::string qual = node->qualname;
     auto* cinfo = classes[qual];
     if (!node->name2.empty()) {
-        if (!node->strs.empty()) throw PvError("generic classes cannot inherit yet", node->line);
-        std::set<std::string> cnames;
-        for (auto& kv : classes) cnames.insert(kv.first);
-        std::string bq = _resolve_named(node->name2, cnames);
-        if (bq.empty()) throw PvError("unknown base class '" + node->name2 + "'", node->line);
+        std::string bq;
+        if (!node->targs.empty()) {
+            if (!node->strs.empty()) throw PvError("generic subclass inheritance is not supported yet", node->line);
+            std::set<std::string> tnames;
+            for (auto& kv : class_templates) tnames.insert(kv.first);
+            std::string tq = _resolve_named(node->name2, tnames);
+            if (tq.empty()) throw PvError("unknown generic base class '" + node->name2 + "'", node->line);
+            auto& tpl = class_templates[tq];
+            if (node->targs.size() != tpl.tparams.size())
+                throw PvError("generic base '" + node->name2 + "' takes " + std::to_string(tpl.tparams.size()) + " type argument(s), got " + std::to_string(node->targs.size()), node->line);
+            std::vector<Ty*> arg_tys;
+            for (auto* a : node->targs) arg_tys.push_back(_ann_ty(a, node->line));
+            bq = _instantiate_class(tq, arg_tys, node->line);
+        } else {
+            if (!node->strs.empty()) throw PvError("generic classes cannot inherit yet", node->line);
+            std::set<std::string> cnames;
+            for (auto& kv : classes) cnames.insert(kv.first);
+            bq = _resolve_named(node->name2, cnames);
+            if (bq.empty()) throw PvError("unknown base class '" + node->name2 + "'", node->line);
+        }
         if (bq == qual) throw PvError("a class cannot inherit from itself", node->line);
         cinfo->base = bq;
     }
@@ -194,8 +209,8 @@ static Node* clone_node(Node* n) {
 }
 
 inline std::string Checker::_instantiate_class(const std::string& tq, std::vector<Ty*> arg_tys, int line) {
-    (void)line;
     auto& tpl = class_templates[tq];
+    if (!tpl.node->name2.empty()) throw PvError("generic templates with base classes are not supported yet", line);
     std::vector<std::string> keyparts;
     for (auto* a : arg_tys) keyparts.push_back(show_ty(a));
     auto key = std::make_pair(tq, keyparts);
@@ -221,6 +236,7 @@ inline std::string Checker::_instantiate_class(const std::string& tq, std::vecto
         }
         auto* cinfo = new ClassInfo();
         cinfo->node = node_copy; cinfo->prefix = tpl.prefix; cinfo->fields = fields;
+        cinfo->own_fields = fields; cinfo->fields_ready = true;
         classes[conc] = cinfo;
         for (auto* item : node_copy->child) {
             if (item->k != "funcdef") continue;

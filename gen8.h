@@ -12,13 +12,18 @@ inline std::vector<std::string> Gen::gen_expr_stmt_lines(Node* e, const std::str
                 std::string tmp = fresh("p");
                 lines.push_back(ind + "PvStr " + tmp + " = " + pr.first + ";");
                 lines.push_back(ind + print_fn(pr.second) + "(" + tmp + ");");
-                temps.push_back(tmp);
+                temps.push_back("pv_str_decref(" + tmp + ");");
+            } else if ((deref(pr.second)->kind == "list" || deref(pr.second)->kind == "dict") && _is_temp_container(e->child[idx])) {
+                std::string tmp = fresh("c");
+                lines.push_back(ind + c_type(deref(pr.second)) + " " + tmp + " = " + pr.first + ";");
+                lines.push_back(ind + print_fn(pr.second) + "(" + tmp + ");");
+                temps.push_back(deref(pr.second)->kind == "list" ? vec_prefix(deref(pr.second)->elem) + "free(" + tmp + ");" : map_prefix(deref(pr.second)) + "free(" + tmp + ");");
             } else {
                 lines.push_back(ind + print_fn(pr.second) + "(" + pr.first + ");");
             }
         }
         lines.push_back(ind + "putchar('\\n');");
-        for (auto& t : temps) lines.push_back(ind + "pv_str_decref(" + t + ");");
+        for (auto& t : temps) lines.push_back(ind + t);
         return lines;
     }
     if (e->k == "method" && e->name == "exit" && e->f["obj"] && e->f["obj"]->k == "name" && e->f["obj"]->name == "os") {
@@ -497,6 +502,20 @@ inline std::vector<std::string> Gen::gen_stmt(Node* s, int level, Node* funcdef)
         std::vector<std::string> lines = {ind + "while ((" + cc.first + ") != 0) {"};
         auto body = gen_stmts(s->child, level + 1, funcdef);
         lines.insert(lines.end(), body.begin(), body.end());
+        lines.push_back(ind + "}");
+        return lines;
+    }
+    if (k == "scope") {
+        int uid = counter++;
+        std::vector<std::string> lines;
+        lines.push_back(ind + "{");
+        lines.push_back(ind + "    PvScopeEnt* _pv_scope" + std::to_string(uid) + " = NULL;");
+        lines.push_back(ind + "    PvScopeEnt** _pv_prev" + std::to_string(uid) + " = pv_scope_cur_slot;");
+        lines.push_back(ind + "    pv_scope_cur_slot = &_pv_scope" + std::to_string(uid) + ";");
+        auto body = gen_stmts(s->child, level + 1, funcdef);
+        lines.insert(lines.end(), body.begin(), body.end());
+        lines.push_back(ind + "    pv_scope_cur_slot = _pv_prev" + std::to_string(uid) + ";");
+        lines.push_back(ind + "    for (PvScopeEnt* _pv_e" + std::to_string(uid) + " = _pv_scope" + std::to_string(uid) + "; _pv_e" + std::to_string(uid) + "; _pv_e" + std::to_string(uid) + " = _pv_e" + std::to_string(uid) + "->next) { if (!*_pv_e" + std::to_string(uid) + "->done) pv_thread_join(_pv_e" + std::to_string(uid) + "->tid); }");
         lines.push_back(ind + "}");
         return lines;
     }

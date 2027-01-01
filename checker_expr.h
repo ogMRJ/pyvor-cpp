@@ -176,6 +176,9 @@ inline void Checker::check_stmt(Node* s) {
         for (auto& v : before) definite.insert(v);
         s->child2 = resolved;
         s->ty = Tnew("void");
+    } else if (k == "scope") {
+        check_block(s->child);
+        s->ty = Tnew("void");
     } else if (k == "while") {
         unify(Tnew("bool"), check_expr(s->f["cond"]), s->f["cond"]->line, "while condition must be bool");
         auto before = definite;

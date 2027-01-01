@@ -276,11 +276,38 @@ static Program load_program(const std::string& entry_path) {
 }
 static std::string compile_entry(const std::string& entry_path, bool test_mode = false, bool overflow_check = true) {
     auto prog = load_program(entry_path);
+    std::string cache_path;
+    try {
+        std::string buf = "pyvor-src-v3-async1";
+        buf += test_mode ? "test" : "prog";
+        buf += overflow_check ? "check" : "wrap";
+        for (auto* f : prog.files) {
+            buf += f->path;
+            buf += '\0';
+            buf += read_file_str(f->path);
+            buf += '\0';
+        }
+        std::string cache_dir = (dir_exists("/tmp/opencode") ? std::string("/tmp/opencode") : fs::temp_directory_path().string()) + "/pyvor-cache";
+        cache_path = cache_dir + "/src_" + Sha256().hex(buf) + ".c";
+        if (file_exists(cache_path)) return read_file_str(cache_path);
+    } catch (...) {
+        cache_path.clear();
+    }
     Checker checker;
     auto* entry_file = prog.files[0];
     checker.check_program(entry_file->stmts, prog.files);
     Gen gen(entry_file->stmts, &checker, prog.files, test_mode, overflow_check);
-    return gen.generate();
+    std::string code = gen.generate();
+    if (!cache_path.empty()) {
+        try {
+            std::error_code ec;
+            fs::create_directories(dir_of(cache_path), ec);
+            std::string tmp = cache_path + ".tmp" + std::to_string((long long)getpid());
+            write_file_str(tmp, code);
+            fs::rename(tmp, cache_path, ec);
+        } catch (...) {}
+    }
+    return code;
 }
 static Checker check_entry(const std::string& entry_path) {
     auto prog = load_program(entry_path);

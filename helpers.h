@@ -615,6 +615,13 @@ static int64_t pv_thread_start(void* (*fn)(void*), void* data) { (void)fn; free(
 static void pv_thread_join(int64_t id) { (void)id; }
 static int64_t pv_thread_done(int64_t id) { (void)id; return 1; }
 #endif
+typedef struct PvScopeEnt { int64_t tid; volatile int* done; struct PvScopeEnt* next; } PvScopeEnt;
+static _Thread_local PvScopeEnt** pv_scope_cur_slot = NULL;
+static void pv_scope_register(int64_t tid, volatile int* done) {
+    if (!pv_scope_cur_slot) return;
+    PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
+    e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;

@@ -142,17 +142,22 @@ inline std::pair<std::string,Ty*> Gen::gen_module_method(const std::string& mod,
             auto* fd = checker->funcs[qual]->node;
             auto& sigp = checker->funcs[qual]->sig_p;
             std::string wname = _thr_name(qual);
-            if (sigp.empty())
-                return {"pv_thread_start(" + wname + ", NULL)", Tnew("thread")};
+            if (sigp.empty()) {
+                std::string tid = fresh("tid");
+                return {"({ int64_t " + tid + " = pv_thread_start(" + wname + ", NULL); pv_scope_register(" + tid + ", &pv_thr_done[" + tid + "]); " + tid + "; })", Tnew("thread")};
+            }
             Ty* pty = deref(sigp[0]);
             std::string ac = codes[1];
             Ty* at = tys[1];
-            if (pty->kind == "class")
-                return {"pv_thread_start(" + wname + ", (void*)(" + ac + "))", Tnew("thread")};
+            if (pty->kind == "class") {
+                std::string tid = fresh("tid");
+                return {"({ int64_t " + tid + " = pv_thread_start(" + wname + ", (void*)(" + ac + ")); pv_scope_register(" + tid + ", &pv_thr_done[" + tid + "]); " + tid + "; })", Tnew("thread")};
+            }
             ac = _copy_for_assign(ac, at, args[1]);
             ac = _retain_if_borrowed_str(ac, at, args[1]);
             std::string bt = fresh("box");
-            std::string code = "({ " + c_type(pty) + "* " + bt + " = (" + c_type(pty) + "*)malloc(sizeof(" + c_type(pty) + ")); *" + bt + " = " + ac + "; pv_thread_start(" + wname + ", " + bt + "); })";
+            std::string tid = fresh("tid");
+            std::string code = "({ " + c_type(pty) + "* " + bt + " = (" + c_type(pty) + "*)malloc(sizeof(" + c_type(pty) + ")); *" + bt + " = " + ac + "; int64_t " + tid + " = pv_thread_start(" + wname + ", " + bt + "); pv_scope_register(" + tid + ", &pv_thr_done[" + tid + "]); " + tid + "; })";
             return {code, Tnew("thread")};
         }
         if (name == "join") return {"pv_thread_join(" + codes[0] + ")", Tnew("void")};

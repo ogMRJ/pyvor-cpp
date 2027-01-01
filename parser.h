@@ -120,6 +120,13 @@ struct Parser {
             fd->is_async = true;
             return fd;
         }
+        if (at_name("scope")) {
+            advance();
+            expect(":");
+            Node* n = new_node("scope", t.line);
+            n->child = parse_suite();
+            return n;
+        }
         if (at_name("def")) {
             if (!top) throw PvError("Pyvor v0.1: functions must be defined at the top level", t.line);
             return parse_funcdef();
@@ -356,6 +363,13 @@ struct Parser {
         if (accept("(")) {
             std::string base = expect_name("a base class name").val;
             while (accept(".")) base += "." + expect_name("a base class name after '.'").val;
+            if (accept("[")) {
+                while (true) {
+                    n->targs.push_back(parse_type());
+                    if (!accept(",")) break;
+                }
+                expect("]");
+            }
             expect(")");
             n->name2 = base;
         }

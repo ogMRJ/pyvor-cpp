@@ -40,6 +40,7 @@ struct Node {
     Ann* retann = nullptr;
     std::vector<std::string> needs;
     std::vector<std::tuple<std::string, Ann*, int>> fields; // enum payload / class raw fields
+    std::vector<Ann*> targs; // base class type arguments (generic inheritance)
     std::vector<std::tuple<std::string, Ty*, int>> rfields; // match-resolved payload fields
     Ty* ty = nullptr;
     std::string qualname;

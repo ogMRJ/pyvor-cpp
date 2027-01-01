@@ -152,10 +152,11 @@ inline std::string Gen::task_helper_defs() {
             + assigns +
             "    b->done = 0;\n"
             "#ifndef __wasi__\n"
-            "    PvTask_" + san + " t; t.box = b; t.tid = pv_thread_start(pv_task_thread_" + san + ", b); return t;\n"
+            "    PvTask_" + san + " t; t.box = b; t.tid = pv_thread_start(pv_task_thread_" + san + ", b); pv_scope_register(t.tid, &b->done); return t;\n"
             "#else\n"
             "    " + wasi_call + "\n"
             "    b->done = 1;\n"
+            "    pv_scope_register(-1, &b->done);\n"
             "    PvTask_" + san + " t; t.box = b; t.tid = -1; return t;\n"
             "#endif\n}");
     }
