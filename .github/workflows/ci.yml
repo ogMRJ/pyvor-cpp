@@ -1,0 +1,19 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {repository: MRJ-Badshah/pyvor, path: pyvor-src}
+      - name: Build pyvorc
+        run: g++ -std=c++17 -O2 -o pyvorc main.cc
+      - name: Smoke test on sibling examples
+        run: |
+          ./pyvorc check pyvor-src/examples/hello.pv
+          ./pyvorc build pyvor-src/examples/fibonacci.pv -o /tmp/fib_prog -O3
+          /tmp/fib_prog
+      - name: Regression suite with pyvorc
+        working-directory: pyvor-src
+        run: PYVOR=$GITHUB_WORKSPACE/pyvorc bash tests/run_regression.sh

@@ -532,13 +532,17 @@ struct Parser {
     Node* parse_comparison() {
         Node* left = parse_add();
         static const std::set<std::string> CMPS = {"==","!=","<","<=",">",">="};
-        if (CMPS.count(peek().val)) {
+        Node* result = nullptr;
+        Node* prev = left;
+        while (CMPS.count(peek().val)) {
             Tok t = advance();
             Node* right = parse_add();
-            if (CMPS.count(peek().val)) throw PvError("chained comparisons are not supported in Pyvor v0.1", peek().line);
-            Node* n = new_node("binop", t.line); n->op = t.val; n->f["l"] = left; n->f["r"] = right; return n;
+            Node* n = new_node("binop", t.line); n->op = t.val; n->f["l"] = prev; n->f["r"] = right;
+            if (!result) result = n;
+            else { Node* a = new_node("binop", t.line); a->op = "and"; a->f["l"] = result; a->f["r"] = n; result = a; }
+            prev = right;
         }
-        return left;
+        return result ? result : left;
     }
     Node* parse_add() {
         Node* left = parse_mul();

@@ -863,16 +863,119 @@ static int cmd_test(const std::vector<std::string>& args) {
     return overall;
 }
 
+static bool repl_is_expr(const std::string& text) {
+    try {
+        auto toks = lex_pyvor(text + "\n");
+        Parser p(toks);
+        Node* e = p.parse_expr();
+        while (p.peek().type == "NEWLINE") p.advance();
+        if (p.peek().type != "EOF") return false;
+        if (e->k == "call" && e->f.count("fn") && e->f["fn"]->k == "name" && e->f["fn"]->name == "print") return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+static int cmd_repl(std::vector<std::string> args) {
+    (void)args;
+    std::string history, prev_out;
+    std::vector<std::string> chunk;
+    auto run_source = [&](const std::string& source, std::string& out, int& rc) -> bool {
+        std::string tmpdir = fs::temp_directory_path().string();
+        std::string pv = tmpdir + "/pyvor_repl_" + std::to_string((long long)getpid()) + ".pv";
+        write_file_str(pv, source);
+        std::string c_code;
+        try {
+            c_code = compile_entry(pv, false, true);
+        } catch (PvError& e) {
+            std::fprintf(stderr, "error: %s\n", e.msg.c_str());
+            std::error_code ec;
+            fs::remove(pv, ec);
+            return false;
+        }
+        std::string exe = tmpdir + "/pyvor_repl_" + std::to_string((long long)getpid());
+        build_c(c_code, exe, "2");
+        std::error_code ec;
+        fs::remove(pv, ec);
+        std::string output;
+        rc = run_cmd_capture(shell_quote(abs_path(exe)), output);
+        fs::remove(exe, ec);
+        out = output;
+        return true;
+    };
+    auto joined_chunk = [&]() {
+        std::string t;
+        for (auto& l : chunk) t += l + "\n";
+        return t;
+    };
+    auto process = [&](const std::string& text) {
+        std::vector<std::string> candidates;
+        std::string stripped = trim_str(text);
+        if (stripped.find('\n') == std::string::npos && repl_is_expr(text))
+            candidates.push_back("print(" + stripped + ")\n");
+        candidates.push_back(text);
+        for (auto& cand : candidates) {
+            std::string out;
+            int rc = 0;
+            if (!run_source(history + cand, out, rc)) continue;
+            if (rc != 0) {
+                if (!out.empty()) {
+                    if (out.rfind(prev_out, 0) == 0) std::fwrite(out.data() + prev_out.size(), 1, out.size() - prev_out.size(), stdout);
+                    else std::fputs(out.c_str(), stdout);
+                    std::fflush(stdout);
+                }
+                std::fprintf(stderr, "runtime error (exit %d)\n", rc);
+                return;
+            }
+            if (out.rfind(prev_out, 0) == 0) std::fwrite(out.data() + prev_out.size(), 1, out.size() - prev_out.size(), stdout);
+            else std::fputs(out.c_str(), stdout);
+            std::fflush(stdout);
+            prev_out = out;
+            history += text;
+            return;
+        }
+    };
+    std::printf("Pyvor REPL — type Pyvor code, blank line ends a block, 'exit' quits\n");
+    std::string line;
+    while (true) {
+        std::printf("%s", chunk.empty() ? ">>> " : "... ");
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) {
+            if (!chunk.empty()) process(joined_chunk());
+            break;
+        }
+        std::string stripped = trim_str(line);
+        if (chunk.empty() && (stripped == "exit" || stripped == "quit")) break;
+        if (stripped.empty()) {
+            if (!chunk.empty()) {
+                process(joined_chunk());
+                chunk.clear();
+            }
+            continue;
+        }
+        chunk.push_back(line);
+        bool opens = !stripped.empty() && stripped.back() == ':';
+        bool indented = !line.empty() && (line[0] == ' ' || line[0] == '\t');
+        if (!opens && !indented && chunk.size() == 1) {
+            process(chunk[0] + "\n");
+            chunk.clear();
+        }
+    }
+    return 0;
+}
+
 // ---------- main ----------
 static void print_help() {
     std::printf("Pyvor %s — a Python-shaped language compiled to fast native code\n", VERSION_STR);
     std::printf("usage:\n");
-    std::printf("  pyvor run FILE.pv\n");
+    std::printf("  pyvor run FILE.pv [-- USERARGS...]\n");
     std::printf("  pyvor build FILE.pv [-o OUT] [--emit-c FILE.c] [--emit-llvm FILE.ll] [-O0..3] [--march=native] [--overflow=check|wrap] [--target native|wasm|llvm]\n");
     std::printf("  pyvor check FILE.pv [--json]\n");
     std::printf("  pyvor test [PATH...]              run test_*.pv / *_test.pv files\n");
     std::printf("  pyvor fmt [--check] FILE...       format source in place\n");
     std::printf("  pyvor lsp                         language server (stdio, diagnostics)\n");
+    std::printf("  pyvor repl                        interactive REPL\n");
     std::printf("  pyvor init [NAME]                 scaffold a project\n");
     std::printf("  pyvor add <name|path|git-url>     install a package into .pyvor/packages\n");
     std::printf("  pyvor install | remove <name> | list\n");
@@ -883,6 +986,7 @@ int main(int argc, char** argv) {
     if (av[0] == "-V" || av[0] == "--version") { std::printf("Pyvor %s\n", VERSION_STR); return 0; }
     std::string cmd = av[0];
     try {
+        if (cmd == "repl") return cmd_repl(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "lsp") return cmd_lsp(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "fmt") return cmd_fmt(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "init") { cmd_init(std::vector<std::string>(av.begin() + 1, av.end())); return 0; }
@@ -913,6 +1017,7 @@ int main(int argc, char** argv) {
         std::string srcfile = av[1];
         std::string out, emit_c, emit_llvm, opt = "2", target = "native";
         bool json_mode = false, march_native = false, overflow_check = true;
+        std::vector<std::string> user_args;
         for (size_t i = 2; i < av.size();) {
             std::string a = av[i];
             auto need = [&](const char* what) -> std::string {
@@ -938,6 +1043,7 @@ int main(int argc, char** argv) {
                 else { std::fprintf(stderr, "unsupported --overflow value '%s' (expected wrap or check)\n", v.c_str()); return 2; }
                 i++;
             } else if (a.rfind("-O", 0) == 0 && a.size() > 2) { opt = a.substr(2); i++; }
+            else if (a == "--") { for (size_t j = i + 1; j < av.size(); j++) user_args.push_back(av[j]); break; }
             else { std::fprintf(stderr, "unknown option '%s'\n", a.c_str()); return 2; }
         }
         if (!file_exists(srcfile)) throw PvError("cannot read file '" + srcfile + "'");
@@ -988,7 +1094,9 @@ int main(int argc, char** argv) {
         if (cmd == "run") {
             if (out.empty()) out = (fs::temp_directory_path() / ("pyvor_run_" + std::to_string((long long)getpid()))).string();
             build_c(c_code, out, opt, march_native, overflow_check);
-            int rc = std::system(shell_quote(abs_path(out)).c_str());
+            std::string cmdline = shell_quote(abs_path(out));
+            for (auto& ua : user_args) cmdline += " " + shell_quote(ua);
+            int rc = std::system(cmdline.c_str());
             std::error_code ec; fs::remove(out, ec);
             return rc == -1 ? 1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : rc);
         }
