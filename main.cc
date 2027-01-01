@@ -1,0 +1,1003 @@
+#include "gen8.h"
+#ifndef _WIN32
+#include <sys/wait.h>
+#else
+#ifndef WIFEXITED
+#define WIFEXITED(st) (1)
+#define WEXITSTATUS(st) ((st) & 0xff)
+#endif
+#endif
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <unistd.h>
+namespace fs = std::filesystem;
+
+// ---------- small utils ----------
+static bool file_exists(const std::string& p) { return fs::is_regular_file(p); }
+static bool dir_exists(const std::string& p) { return fs::is_directory(p); }
+static std::string read_file_str(const std::string& p) {
+    std::ifstream in(p);
+    std::stringstream ss; ss << in.rdbuf();
+    return ss.str();
+}
+static void write_file_str(const std::string& p, const std::string& s) {
+    std::ofstream out(p);
+    out << s;
+}
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); out += b; }
+        else out += (char)c;
+    }
+    return out;
+}
+static std::string shell_quote(const std::string& s) {
+#ifdef _WIN32
+    // cmd.exe /c mangles commands starting with a quoted path; leave
+    // space-free paths bare (the common case for compiler/temp paths).
+    if (s.find_first_of(" \t\"&|<>^%") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) { if (c == '"') out += "\\\""; else out += c; }
+    out += "\"";
+    return out;
+#else
+    std::string out = "'";
+    for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
+    out += "'";
+    return out;
+#endif
+}
+static int run_cmd_capture(const std::string& cmd, std::string& output) {
+    output.clear();
+    FILE* pipe = popen((cmd + " 2>&1").c_str(), "r");
+    if (!pipe) return -1;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, pipe)) > 0) output.append(buf, n);
+    int rc = pclose(pipe);
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : rc;
+}
+static std::string which_program(const std::string& name) {
+    std::string out;
+#ifdef _WIN32
+    std::string cmd = "where " + name + " 2>nul";
+#else
+    std::string cmd = "command -v " + shell_quote(name) + " 2>/dev/null";
+#endif
+    if (run_cmd_capture(cmd, out) == 0) {
+        std::string t = trim_str(out);
+        if (!t.empty()) return t.substr(0, t.find('\n'));
+    }
+    return "";
+}
+static std::string getcwd_str() {
+    char buf[4096];
+    return getcwd(buf, sizeof buf) ? std::string(buf) : std::string(".");
+}
+static std::string abs_path(const std::string& p) {
+    std::error_code ec;
+    auto r = fs::absolute(fs::path(p), ec);
+    return ec ? p : r.string();
+}
+static std::string dir_of(const std::string& p) {
+    auto d = fs::path(p).parent_path();
+    return d.empty() ? std::string(".") : d.string();
+}
+static std::string base_of(const std::string& p) { return fs::path(p).filename().string(); }
+static std::string joinp(const std::string& a, const std::string& b) { return (fs::path(a) / b).string(); }
+static std::vector<std::string> split_dotted(const std::string& s) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        auto pos = s.find('.', start);
+        out.push_back(s.substr(start, pos == std::string::npos ? pos : pos - start));
+        if (pos == std::string::npos) break;
+        start = pos + 1;
+    }
+    return out;
+}
+
+// ---------- SHA256 (for build cache keys) ----------
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+    void block(const unsigned char* p) {
+        static const uint32_t K[64] = {
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t(p[i*4])<<24)|(uint32_t(p[i*4+1])<<16)|(uint32_t(p[i*4+2])<<8)|uint32_t(p[i*4+3]);
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+    }
+    std::string hex(const std::string& data) {
+        std::vector<unsigned char> msg(data.begin(), data.end());
+        uint64_t bits = msg.size() * 8;
+        msg.push_back(0x80);
+        while (msg.size() % 64 != 56) msg.push_back(0);
+        for (int i = 7; i >= 0; i--) msg.push_back((unsigned char)(bits >> (i * 8)));
+        for (size_t off = 0; off < msg.size(); off += 64) block(msg.data() + off);
+        char buf[8];
+        std::string out;
+        for (int i = 0; i < 8; i++) { std::snprintf(buf, sizeof buf, "%08x", h[i]); out += buf; }
+        return out;
+    }
+};
+
+// ---------- project / loader ----------
+static std::string find_project_root(const std::string& start_dir) {
+    std::string d = abs_path(start_dir);
+    while (true) {
+        if (file_exists(joinp(d, "pyvor.toml"))) return d;
+        std::string parent = fs::path(d).parent_path().string();
+        if (parent == d || parent.empty()) return "";
+        d = parent;
+    }
+}
+struct Manifest {
+    std::map<std::string,std::string> root;
+    std::map<std::string,std::string> deps;
+    bool exists = false;
+};
+static Manifest load_manifest(const std::string& root) {
+    Manifest m;
+    std::string path = joinp(root, "pyvor.toml");
+    if (!file_exists(path)) return m;
+    m.exists = true;
+    std::string section = "root";
+    for (auto& raw : split_lines(read_file_str(path))) {
+        std::string line = trim_str(raw);
+        if (line.empty() || line[0] == '#') continue;
+        if (line.size() >= 2 && line.front() == '[' && line.back() == ']') { section = trim_str(line.substr(1, line.size() - 2)); continue; }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim_str(line.substr(0, eq));
+        std::string val = trim_str(line.substr(eq + 1));
+        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') val = val.substr(1, val.size() - 2);
+        if (section == "dependencies") m.deps[key] = val;
+        else if (section == "root") m.root[key] = val;
+    }
+    return m;
+}
+struct Resolved { std::string kind; std::string qual; std::string path; };
+static Resolved resolve_module(const std::string& name, const std::string& importer_dir,
+                               const std::string& entry_dir, const std::string& project_root, int line) {
+    if (name.find('.') == std::string::npos && is_module(name)) return {"builtin", name, ""};
+    auto parts = split_dotted(name);
+    std::vector<std::string> roots;
+    for (auto* r : {&importer_dir, &entry_dir, &project_root}) {
+        if (!r->empty() && std::find(roots.begin(), roots.end(), *r) == roots.end()) roots.push_back(*r);
+    }
+    auto join_parts = [](const std::string& base, const std::vector<std::string>& ps) {
+        fs::path p = base;
+        for (auto& x : ps) p /= x;
+        return p.string();
+    };
+    for (auto& r : roots) {
+        std::vector<std::pair<std::string,std::vector<std::string>>> cands;
+        cands.push_back({r, parts});
+        { auto pp = parts; cands.push_back({joinp(r, ".pyvor/packages"), pp}); }
+        { std::vector<std::string> rest = parts.size() == 1 ? parts : std::vector<std::string>(parts.begin() + 1, parts.end());
+          cands.push_back({joinp(joinp(r, ".pyvor/packages"), parts[0]), rest}); }
+        { std::vector<std::string> rest(parts.begin() + 1, parts.end());
+          cands.push_back({joinp(joinp(joinp(r, ".pyvor/packages"), parts[0]), "src"), rest}); }
+        { std::vector<std::string> rest(parts.begin() + 1, parts.end());
+          cands.push_back({joinp(joinp(r, parts[0]), "src"), rest}); }
+        for (auto& c : cands) {
+            std::string cand = join_parts(c.first, c.second) + ".pv";
+            if (file_exists(cand)) return {"user", name, abs_path(cand)};
+        }
+    }
+    std::string where = entry_dir + (project_root.empty() ? "" : " and project " + project_root);
+    throw PvError("unknown module '" + name + "' (searched " + where + ")", line);
+}
+struct Program {
+    std::vector<FileInfo*> files;
+    std::string entry_dir;
+    std::string project_root;
+    std::string entry_path;
+};
+static Program load_program(const std::string& entry_path) {
+    Program prog;
+    prog.entry_path = abs_path(entry_path);
+    if (!file_exists(prog.entry_path)) throw PvError("cannot read file '" + entry_path + "'");
+    prog.entry_dir = dir_of(prog.entry_path);
+    prog.project_root = find_project_root(prog.entry_dir);
+    std::map<std::string,std::string> by_qualified;
+    std::map<std::string,std::string> seen;
+    std::vector<std::pair<std::string,std::string>> queue = {{prog.entry_path, ""}};
+    while (!queue.empty()) {
+        auto front = queue.front();
+        queue.erase(queue.begin());
+        std::string path = front.first, prefix = front.second;
+        std::string real = fs::weakly_canonical(fs::path(path)).string();
+        if (seen.count(real)) continue;
+        seen[real] = prefix;
+        std::string src;
+        try { src = read_file_str(path); } catch (...) { throw PvError("cannot read file '" + path + "'"); }
+        if (src.empty() && !file_exists(path)) throw PvError("cannot read file '" + path + "'");
+        auto stmts = parse_source_cpp(src);
+        if (!prefix.empty()) {
+            for (auto* s : stmts) {
+                if (s->k != "funcdef" && s->k != "classdef" && s->k != "import" &&
+                    s->k != "enumdef" && s->k != "traitdef" && s->k != "impldef" && s->k != "externdef")
+                    throw PvError("module '" + prefix + "' may only contain imports, classes and functions", s->line);
+            }
+        }
+        auto* fi = new FileInfo();
+        fi->stmts = stmts; fi->prefix = prefix; fi->path = path;
+        prog.files.push_back(fi);
+        if (!prefix.empty()) by_qualified[prefix] = path;
+        std::string importer_dir = dir_of(path);
+        for (auto* s : stmts) {
+            if (s->k != "import") continue;
+            auto res = resolve_module(s->name, importer_dir, prog.entry_dir, prog.project_root, s->line);
+            std::string alias = s->name2.empty() ? split_dotted(s->name).back() : s->name2;
+            if (fi->aliases.count(alias)) throw PvError("duplicate import alias '" + alias + "'", s->line);
+            if (res.kind == "builtin") {
+                fi->aliases[alias] = {"builtin", res.qual};
+            } else {
+                fi->aliases[alias] = {"user", res.qual};
+                bool queued = false;
+                for (auto& q : queue) if (q.second == res.qual) queued = true;
+                if (!by_qualified.count(res.qual) && !queued) queue.push_back({res.path, res.qual});
+            }
+        }
+    }
+    return prog;
+}
+static std::string compile_entry(const std::string& entry_path, bool test_mode = false, bool overflow_check = true) {
+    auto prog = load_program(entry_path);
+    Checker checker;
+    auto* entry_file = prog.files[0];
+    checker.check_program(entry_file->stmts, prog.files);
+    Gen gen(entry_file->stmts, &checker, prog.files, test_mode, overflow_check);
+    return gen.generate();
+}
+static Checker check_entry(const std::string& entry_path) {
+    auto prog = load_program(entry_path);
+    Checker checker;
+    checker.check_program(prog.files[0]->stmts, prog.files);
+    return checker;
+}
+
+// ---------- build backends ----------
+static std::string _find_cc() {
+    const char* env = std::getenv("CC");
+    if (env && *env) return env;
+    for (auto cand : {"cc", "gcc", "clang"}) {
+        std::string f = which_program(cand);
+        if (!f.empty()) return f;
+    }
+    throw PvError("no C compiler found: install gcc or clang and put it on PATH (Windows/MinGW provides 'gcc', not 'cc'), or set CC to a compiler path");
+}
+static std::vector<std::string> _extra_link_libs() {
+#ifdef _WIN32
+    return {"-lws2_32", "-lpthread"};
+#else
+    return {"-lpthread"};
+#endif
+}
+static bool g_use_cache = true;
+static void build_c(const std::string& c_code, const std::string& out_path, const std::string& opt = "2",
+                    bool march_native = false, bool overflow_check = true) {
+    std::string cc = _find_cc();
+    std::string cache_dir = (fs::temp_directory_path() / "pyvor-cache").string();
+    std::string cache_exe;
+    if (g_use_cache) {
+        Sha256 sha;
+        std::string keysrc = cc + opt + (march_native ? "march" : "generic") + (overflow_check ? "check" : "wrap") + std::string("\0v2\0") + c_code;
+        cache_exe = cache_dir + "/" + sha.hex(keysrc);
+#ifdef _WIN32
+        cache_exe += ".exe";
+#endif
+        std::error_code ec;
+        if (fs::is_regular_file(cache_exe, ec)) {
+            fs::copy_file(cache_exe, out_path, fs::copy_options::overwrite_existing, ec);
+            if (!ec) {
+                try { fs::permissions(out_path, fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read, fs::perm_options::replace, ec); } catch (...) {}
+                return;
+            }
+        }
+    }
+    std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+    std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
+    write_file_str(c_path, c_code);
+    std::string cmd = shell_quote(cc) + " -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11";
+    if (march_native) cmd += " -march=native";
+    cmd += " -o " + shell_quote(out_path) + " " + shell_quote(c_path) + " -lm";
+    for (auto& l : _extra_link_libs()) cmd += " " + l;
+    std::string output;
+    int rc = run_cmd_capture(cmd, output);
+    std::error_code ec;
+    fs::remove(c_path, ec);
+    if (rc != 0) throw PvError("C compilation failed:\n" + trim_str(output));
+    if (g_use_cache && !cache_exe.empty()) {
+        std::error_code ec2;
+        fs::create_directories(cache_dir, ec2);
+        fs::copy_file(out_path, cache_exe, fs::copy_options::overwrite_existing, ec2);
+    }
+}
+static std::string _require_clang() {
+    std::string c = which_program("clang");
+    if (c.empty()) throw PvError("LLVM backend needs clang installed (apt install clang, or use --target native)");
+    return c;
+}
+static std::string gen_llvm_ir(const std::string& srcfile, const std::string& opt = "2", bool march_native = false, bool overflow_check = true) {
+    std::string clang = _require_clang();
+    std::string c_code = compile_entry(srcfile, false, overflow_check);
+    std::string tmpdir = fs::temp_directory_path().string();
+    std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
+    std::string ll_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".ll";
+    write_file_str(c_path, c_code);
+    std::string cmd = shell_quote(clang) + " -S -emit-llvm -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11";
+    if (march_native) cmd += " -march=native";
+    cmd += " -o " + shell_quote(ll_path) + " " + shell_quote(c_path);
+    std::string output;
+    int rc = run_cmd_capture(cmd, output);
+    std::error_code ec; fs::remove(c_path, ec);
+    if (rc != 0) throw PvError("LLVM IR emission failed:\n" + trim_str(output));
+    std::string ir = read_file_str(ll_path);
+    fs::remove(ll_path, ec);
+    return ir;
+}
+static std::string build_llvm_native(const std::string& srcfile, const std::string& out_path, const std::string& opt = "2",
+                                     bool march_native = false, bool overflow_check = true) {
+    std::string clang = _require_clang();
+    std::string ir = gen_llvm_ir(srcfile, opt, march_native, overflow_check);
+    std::string tmpdir = fs::temp_directory_path().string();
+    std::string ll_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".ll";
+    write_file_str(ll_path, ir);
+    std::string cmd = shell_quote(clang) + " -O" + opt;
+    if (march_native) cmd += " -march=native";
+    cmd += " -o " + shell_quote(out_path) + " " + shell_quote(ll_path) + " -lm";
+    for (auto& l : _extra_link_libs()) cmd += " " + l;
+    std::string output;
+    int rc = run_cmd_capture(cmd, output);
+    std::error_code ec; fs::remove(ll_path, ec);
+    if (rc != 0) throw PvError("LLVM native build failed:\n" + trim_str(output));
+    return out_path;
+}
+
+// ---------- fmt ----------
+static std::string format_source(const std::string& src) {
+    std::vector<std::string> out;
+    int blank_run = 0;
+    for (auto& raw : split_lines(src)) {
+        std::string line;
+        for (char ch : raw) {
+            if (ch == '\t') line += "    ";
+            else line += ch;
+        }
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\r' || line.back() == '\t')) line.pop_back();
+        if (trim_str(line).empty()) {
+            if (++blank_run > 1) continue;
+            out.push_back("");
+        } else {
+            blank_run = 0;
+            out.push_back(line);
+        }
+    }
+    while (!out.empty() && out.back().empty()) out.pop_back();
+    std::string s = join_strs(out, "\n");
+    if (!s.empty()) s += "\n";
+    return s;
+}
+static int cmd_fmt(const std::vector<std::string>& args) {
+    bool check_only = std::find(args.begin(), args.end(), "--check") != args.end();
+    std::vector<std::string> files;
+    for (auto& a : args) if (a != "--check") files.push_back(a);
+    if (files.empty()) throw PvError("usage: pyvor fmt [--check] FILE.pv ...");
+    std::vector<std::string> targets;
+    for (auto& path : files) {
+        if (dir_exists(path)) {
+            for (auto& ent : fs::recursive_directory_iterator(path)) {
+                if (ent.is_regular_file() && ent.path().extension() == ".pv") targets.push_back(ent.path().string());
+            }
+        } else if (file_exists(path)) targets.push_back(path);
+        else throw PvError("no such file '" + path + "'");
+    }
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    int changed = 0;
+    for (auto& path : targets) {
+        std::string src = read_file_str(path);
+        std::string formatted = format_source(src);
+        if (formatted != src) {
+            changed++;
+            if (check_only) std::printf("%s: would reformat\n", path.c_str());
+            else { write_file_str(path, formatted); std::printf("formatted %s\n", path.c_str()); }
+        }
+    }
+    if (check_only && changed) { std::printf("%d file(s) need formatting\n", changed); return 1; }
+    return 0;
+}
+
+// ---------- LSP ----------
+static std::vector<std::map<std::string, std::string>> lsp_diagnostics(const std::string& text) {
+    std::vector<std::map<std::string,std::string>> diags;
+    Checker checker;
+    try {
+        auto stmts = parse_source_cpp(text);
+        checker.check_program(stmts, {});
+    } catch (PvError& err) {
+        std::vector<std::pair<int,std::string>> pairs = checker.errors.empty()
+            ? std::vector<std::pair<int,std::string>>{{err.line ? err.line : 1, err.msg}}
+            : checker.errors;
+        for (auto& pr : pairs) diags.push_back({{"line", std::to_string(std::max(pr.first - 1, 0))}, {"message", pr.second}});
+    }
+    return diags;
+}
+static std::string json_find_string(const std::string& s, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    auto idx = s.find(needle);
+    if (idx == std::string::npos) return "";
+    auto colon = s.find(':', idx + needle.size());
+    if (colon == std::string::npos) return "";
+    size_t i = colon + 1;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= s.size() || s[i] != '"') return "";
+    i++;
+    std::string out;
+    while (i < s.size() && s[i] != '"') {
+        if (s[i] == '\\' && i + 1 < s.size()) { i++; out += s[i]; }
+        else out += s[i];
+        i++;
+    }
+    return out;
+}
+static int cmd_lsp(const std::vector<std::string>& args) {
+    (void)args;
+    bool shutdown_seen = false;
+    auto send = [](const std::string& body) {
+        std::string header = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        fwrite(header.data(), 1, header.size(), stdout);
+        fwrite(body.data(), 1, body.size(), stdout);
+        fflush(stdout);
+    };
+    std::string pending;
+    auto read_exact = [&](size_t n) -> std::string {
+        std::string data;
+        char buf[8192];
+        while (data.size() < n) {
+            size_t want = std::min(sizeof buf, n - data.size());
+            size_t got = fread(buf, 1, want, stdin);
+            if (got == 0) break;
+            data.append(buf, got);
+        }
+        return data;
+    };
+    while (true) {
+        // read headers line by line via std::getline on stdin (binary)
+        std::map<std::string,std::string> headers;
+        std::string line;
+        bool any = false;
+        while (std::getline(std::cin, line)) {
+            any = true;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) break;
+            auto colon = line.find(':');
+            if (colon != std::string::npos) {
+                std::string k = trim_str(line.substr(0, colon));
+                std::transform(k.begin(), k.end(), k.begin(), ::tolower);
+                headers[k] = trim_str(line.substr(colon + 1));
+            }
+        }
+        if (!any) break;
+        int length = 0;
+        try { length = std::stoi(headers["content-length"]); } catch (...) { length = 0; }
+        if (length <= 0) continue;
+        std::string body = read_exact((size_t)length);
+        if ((int)body.size() < length) break;
+        std::string method = json_find_string(body, "method");
+        // id raw token
+        std::string id_raw = "null";
+        {
+            auto idx = body.find("\"id\"");
+            if (idx != std::string::npos) {
+                auto colon = body.find(':', idx + 4);
+                if (colon != std::string::npos) {
+                    size_t i = colon + 1;
+                    while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) i++;
+                    size_t start = i;
+                    if (i < body.size() && body[i] == '"') {
+                        i++;
+                        while (i < body.size() && body[i] != '"') { if (body[i] == '\\' && i + 1 < body.size()) i++; i++; }
+                        if (i < body.size()) i++;
+                    } else {
+                        while (i < body.size() && body[i] != ',' && body[i] != '}') i++;
+                    }
+                    id_raw = trim_str(body.substr(start, i - start));
+                }
+            }
+        }
+        bool has_id = body.find("\"id\"") != std::string::npos;
+        if (method == "exit") break;
+        if (method == "shutdown") {
+            shutdown_seen = true;
+            if (has_id) send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":null}");
+            continue;
+        }
+        if (method == "initialize") {
+            if (has_id) send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},\"serverInfo\":{\"name\":\"pyvor-lsp\",\"version\":\"" + std::string(VERSION_STR) + "\"}}}");
+            continue;
+        }
+        if (method == "textDocument/didOpen" || method == "textDocument/didChange") {
+            std::string uri = json_find_string(body, "uri");
+            std::string text;
+            if (method == "textDocument/didOpen") {
+                text = json_find_string(body, "text");
+            } else {
+                // last "text":"..." occurrence: approximate by scanning all and taking last via find from end
+                auto pos = body.rfind("\"text\"");
+                if (pos != std::string::npos) {
+                    std::string sub = body.substr(pos);
+                    text = json_find_string(sub, "text");
+                }
+            }
+            auto diags = lsp_diagnostics(text);
+            std::string dstr = "[";
+            for (size_t i = 0; i < diags.size(); i++) {
+                if (i) dstr += ",";
+                dstr += "{\"range\":{\"start\":{\"line\":" + diags[i]["line"] + ",\"character\":0},\"end\":{\"line\":" + diags[i]["line"] + ",\"character\":1}},\"severity\":1,\"source\":\"pyvor\",\"message\":\"" + json_escape(diags[i]["message"]) + "\"}";
+            }
+            dstr += "]";
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + json_escape(uri) + "\",\"diagnostics\":" + dstr + "}}");
+            continue;
+        }
+        if (method == "textDocument/didClose") {
+            std::string uri = json_find_string(body, "uri");
+            send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + json_escape(uri) + "\",\"diagnostics\":[]}}");
+            continue;
+        }
+        if (method == "initialized") continue;
+        if (has_id)
+            send("{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"error\":{\"code\":-32601,\"message\":\"method not found: " + json_escape(method) + "\"}}");
+    }
+    return shutdown_seen ? 0 : 1;
+}
+
+// ---------- packages ----------
+static std::string find_project_for_cli() {
+    std::string root = find_project_root(getcwd_str());
+    if (root.empty()) throw PvError("not inside a Pyvor project (no pyvor.toml found upward; run 'pyvor init <name>' first)");
+    return root;
+}
+struct LockEntry { std::string source; std::string version; std::vector<std::string> files; };
+static std::map<std::string, LockEntry> read_lock(const std::string& root) {
+    std::map<std::string, LockEntry> out;
+    std::string path = joinp(root, "pyvor.lock");
+    if (!file_exists(path)) return out;
+    std::string text = read_file_str(path);
+    // Minimal extraction: find "name": { ... } blocks inside "packages".
+    auto pidx = text.find("\"packages\"");
+    if (pidx == std::string::npos) return out;
+    size_t i = text.find('{', text.find('{', pidx));
+    if (i == std::string::npos) return out;
+    i++;
+    auto skip_ws = [&]() { while (i < text.size() && std::isspace((unsigned char)text[i])) i++; };
+    auto parse_str = [&]() -> std::string {
+        if (i >= text.size() || text[i] != '"') return "";
+        i++;
+        std::string s;
+        while (i < text.size() && text[i] != '"') {
+            if (text[i] == '\\' && i + 1 < text.size()) { i++; s += text[i]; }
+            else s += text[i];
+            i++;
+        }
+        i++;
+        return s;
+    };
+    while (true) {
+        skip_ws();
+        if (i >= text.size() || text[i] == '}') break;
+        if (text[i] == ',') { i++; continue; }
+        std::string name = parse_str();
+        skip_ws();
+        if (i < text.size() && text[i] == ':') i++;
+        skip_ws();
+        if (i >= text.size() || text[i] != '{') break;
+        i++;
+        LockEntry e;
+        while (true) {
+            skip_ws();
+            if (i >= text.size() || text[i] == '}') { i++; break; }
+            if (text[i] == ',') { i++; continue; }
+            std::string key = parse_str();
+            skip_ws();
+            if (i < text.size() && text[i] == ':') i++;
+            skip_ws();
+            if (key == "source") e.source = parse_str();
+            else if (key == "version") e.version = parse_str();
+            else if (key == "files") {
+                if (i < text.size() && text[i] == '[') {
+                    i++;
+                    while (true) {
+                        skip_ws();
+                        if (i < text.size() && text[i] == ']') { i++; break; }
+                        if (i < text.size() && text[i] == ',') { i++; continue; }
+                        e.files.push_back(parse_str());
+                    }
+                }
+            } else {
+                // skip value
+                if (i < text.size() && text[i] == '"') parse_str();
+                else while (i < text.size() && text[i] != ',' && text[i] != '}') i++;
+            }
+        }
+        if (!name.empty()) out[name] = e;
+    }
+    return out;
+}
+static void write_lock(const std::string& root, const std::map<std::string, LockEntry>& lock) {
+    std::string out = "{\n  \"packages\": {";
+    bool first = true;
+    for (auto& kv : lock) {
+        out += first ? "\n" : ",\n";
+        first = false;
+        out += "    \"" + json_escape(kv.first) + "\": {\n";
+        out += "      \"source\": \"" + json_escape(kv.second.source) + "\",\n";
+        out += "      \"version\": \"" + json_escape(kv.second.version) + "\",\n";
+        out += "      \"files\": [";
+        for (size_t i = 0; i < kv.second.files.size(); i++) {
+            if (i) out += ", ";
+            out += "\"" + json_escape(kv.second.files[i]) + "\"";
+        }
+        out += "]\n    }";
+    }
+    out += lock.empty() ? "}\n}\n" : "\n  }\n}\n";
+    write_file_str(joinp(root, "pyvor.lock"), out);
+}
+struct PkgSource { std::string name; std::string version; std::vector<std::pair<std::string,std::string>> files; };
+static PkgSource read_package_source(const std::string& source) {
+    std::error_code ec;
+    if (fs::is_directory(source, ec)) {
+        std::string manifest_name, version = "0.1.0";
+        if (file_exists(joinp(source, "pyvor.toml"))) {
+            auto mf = load_manifest(source);
+            auto it = mf.root.find("name");
+            if (it != mf.root.end()) manifest_name = it->second;
+            auto vit = mf.root.find("version");
+            if (vit != mf.root.end()) version = vit->second;
+        }
+        if (manifest_name.empty()) manifest_name = base_of(abs_path(source));
+        std::string srcdir = dir_exists(joinp(source, "src")) ? joinp(source, "src") : source;
+        std::vector<std::pair<std::string,std::string>> files;
+        for (auto& ent : fs::recursive_directory_iterator(srcdir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".pv") {
+                std::string rel = fs::relative(ent.path(), srcdir, ec).string();
+                files.push_back({rel, ent.path().string()});
+            }
+        }
+        std::sort(files.begin(), files.end());
+        if (files.empty()) throw PvError("package '" + source + "' contains no .pv modules");
+        return {manifest_name, version, files};
+    }
+    if (file_exists(source) && source.size() >= 3 && source.substr(source.size() - 3) == ".pv") {
+        std::string base = base_of(source);
+        return {base.substr(0, base.size() - 3), "0.1.0", {{base, source}}};
+    }
+    if (source.rfind("http", 0) == 0 || source.rfind("git@", 0) == 0) {
+        std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+        tmpdir += "/pyvor_pkg_" + std::to_string((long long)getpid());
+        std::string dest = tmpdir + "/pkg";
+        std::string output;
+        int rc = run_cmd_capture("git clone --quiet --depth 1 " + shell_quote(source) + " " + shell_quote(dest), output);
+        if (rc != 0) throw PvError("git clone failed for '" + source + "': " + trim_str(output).substr(0, 300));
+        return read_package_source(dest);
+    }
+    const char* envr = std::getenv("PYVOR_REGISTRY");
+    std::string registry = envr ? std::string(envr) : dir_of(abs_path("/proc/self/exe")) + "/registry";
+    if (envr && !*envr) registry = dir_of(abs_path("/proc/self/exe")) + "/registry";
+    std::string cand = joinp(registry, source);
+    if (dir_exists(cand)) return read_package_source(cand);
+    throw PvError("cannot find package '" + source + "' (not a local path, git URL, or registry entry in " + registry + ")");
+}
+static void update_manifest_deps(const std::string& root, const std::string& name, const std::string& source) {
+    std::string path = joinp(root, "pyvor.toml");
+    std::string text = file_exists(path) ? read_file_str(path) : "";
+    auto lines = split_lines(text);
+    std::vector<std::string> out;
+    bool in_dep = false, replaced = false, saw = false;
+    for (auto& ln : lines) {
+        std::string stripped = trim_str(ln);
+        if (!stripped.empty() && stripped[0] == '[') {
+            if (in_dep && !replaced) { out.push_back(name + " = \"" + source + "\""); replaced = true; }
+            in_dep = stripped == "[dependencies]";
+            saw = saw || in_dep;
+            out.push_back(ln);
+            continue;
+        }
+        if (in_dep) {
+            auto eq = stripped.find('=');
+            if (eq != std::string::npos && trim_str(stripped.substr(0, eq)) == name) {
+                out.push_back(name + " = \"" + source + "\"");
+                replaced = true;
+                continue;
+            }
+        }
+        out.push_back(ln);
+    }
+    if (in_dep && !replaced) { out.push_back(name + " = \"" + source + "\""); replaced = true; }
+    if (!saw) {
+        if (!out.empty() && !trim_str(out.back()).empty()) out.push_back("");
+        out.push_back("[dependencies]");
+        out.push_back(name + " = \"" + source + "\"");
+    }
+    write_file_str(path, join_strs(out, "\n") + "\n");
+}
+static std::string install_package(const std::string& source, bool update_manifest = true, const std::string& project_root = "") {
+    std::string root = project_root.empty() ? find_project_for_cli() : project_root;
+    auto pkg = read_package_source(source);
+    std::string dest = joinp(joinp(joinp(root, ".pyvor"), "packages"), pkg.name);
+    std::error_code ec;
+    if (dir_exists(dest)) fs::remove_all(dest, ec);
+    for (auto& pr : pkg.files) {
+        std::string target = joinp(dest, pr.first);
+        fs::create_directories(dir_of(target), ec);
+        fs::copy_file(pr.second, target, fs::copy_options::overwrite_existing, ec);
+    }
+    auto lock = read_lock(root);
+    LockEntry e; e.source = source; e.version = pkg.version;
+    for (auto& pr : pkg.files) e.files.push_back(pr.first);
+    lock[pkg.name] = e;
+    write_lock(root, lock);
+    if (update_manifest) update_manifest_deps(root, pkg.name, source);
+    std::printf("installed %s@%s (%zu module file(s)) -> .pyvor/packages/%s\n", pkg.name.c_str(), pkg.version.c_str(), pkg.files.size(), pkg.name.c_str());
+    return pkg.name;
+}
+static void remove_package(const std::string& name) {
+    std::string root = find_project_for_cli();
+    std::string dest = joinp(joinp(joinp(root, ".pyvor"), "packages"), name);
+    std::error_code ec;
+    if (dir_exists(dest)) fs::remove_all(dest, ec);
+    auto lock = read_lock(root);
+    lock.erase(name);
+    write_lock(root, lock);
+    // remove dependency line from manifest (simple: rewrite via load + write)
+    std::string path = joinp(root, "pyvor.toml");
+    if (file_exists(path)) {
+        std::vector<std::string> out;
+        bool in_dep = false;
+        for (auto& ln : split_lines(read_file_str(path))) {
+            std::string st = trim_str(ln);
+            if (!st.empty() && st[0] == '[') { in_dep = st == "[dependencies]"; out.push_back(ln); continue; }
+            if (in_dep) {
+                auto eq = st.find('=');
+                if (eq != std::string::npos && trim_str(st.substr(0, eq)) == name) continue;
+            }
+            out.push_back(ln);
+        }
+        write_file_str(path, join_strs(out, "\n") + "\n");
+    }
+    std::printf("removed %s\n", name.c_str());
+}
+static void list_packages() {
+    std::string root = find_project_for_cli();
+    auto lock = read_lock(root);
+    for (auto& kv : lock)
+        std::printf("%s@%s  <- %s\n", kv.first.c_str(), kv.second.version.c_str(), kv.second.source.c_str());
+}
+
+// ---------- init/test ----------
+static void cmd_init(const std::vector<std::string>& args) {
+    std::string name, target;
+    if (!args.empty()) {
+        name = args[0];
+        target = joinp(getcwd_str(), name);
+    } else {
+        target = getcwd_str();
+        name = base_of(target);
+        if (name.empty()) name = "myapp";
+    }
+    bool valid = !name.empty() && (std::isalpha((unsigned char)name[0]) || name[0] == '_');
+    for (char c : name) if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-')) valid = false;
+    if (!valid) throw PvError("invalid project name '" + name + "'");
+    if (file_exists(joinp(target, "pyvor.toml"))) throw PvError("'" + target + "' is already a Pyvor project");
+    std::error_code ec;
+    fs::create_directories(joinp(target, "tests"), ec);
+    write_file_str(joinp(target, "pyvor.toml"), "name = \"" + name + "\"\nversion = \"0.1.0\"\ndescription = \"A Pyvor project\"\n\n[dependencies]\n");
+    write_file_str(joinp(target, "main.pv"), "print(\"Hello from " + name + "!\")\n");
+    write_file_str(joinp(target, "tests/test_main.pv"), "def test_hello() -> void needs { io }:\n    assert_eq(1 + 1, 2)\n    assert(True)\n");
+    write_file_str(joinp(target, "README.md"), "# " + name + "\n\nRun: `pyvor run main.pv`  \nTest: `pyvor test`\n");
+    std::printf("created Pyvor project '%s' in %s\n", name.c_str(), target.c_str());
+}
+static int cmd_test(const std::vector<std::string>& args) {
+    std::vector<std::string> paths = args.empty() ? std::vector<std::string>{getcwd_str()} : args;
+    std::vector<std::string> files;
+    for (auto& p : paths) {
+        if (file_exists(p)) files.push_back(p);
+        else if (dir_exists(p)) {
+            for (auto& ent : fs::recursive_directory_iterator(p)) {
+                if (!ent.is_regular_file()) continue;
+                std::string fn = ent.path().filename().string();
+                if (fn.rfind("test_", 0) == 0 || fn.find("_test.pv") != std::string::npos) files.push_back(ent.path().string());
+            }
+        } else throw PvError("no such path '" + p + "'");
+    }
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    if (files.empty()) {
+        std::printf("no test files found (looked for test_*.pv and *_test.pv)\n");
+        return 1;
+    }
+    int overall = 0;
+    for (auto& f : files) {
+        std::printf("== %s\n", f.c_str());
+        std::string c_code = compile_entry(f, true, true);
+        std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+        std::string exe = tmpdir + "/pyvor_test_" + std::to_string((long long)getpid()) + "_" + std::to_string(std::hash<std::string>{}(f) % 100000);
+        build_c(c_code, exe, "2");
+        int rc = std::system((shell_quote(abs_path(exe))).c_str());
+        std::error_code ec; fs::remove(exe, ec);
+        if (rc != 0) overall = 1;
+    }
+    return overall;
+}
+
+// ---------- main ----------
+static void print_help() {
+    std::printf("Pyvor %s — a Python-shaped language compiled to fast native code\n", VERSION_STR);
+    std::printf("usage:\n");
+    std::printf("  pyvor run FILE.pv\n");
+    std::printf("  pyvor build FILE.pv [-o OUT] [--emit-c FILE.c] [--emit-llvm FILE.ll] [-O0..3] [--march=native] [--overflow=check|wrap] [--target native|wasm|llvm]\n");
+    std::printf("  pyvor check FILE.pv [--json]\n");
+    std::printf("  pyvor test [PATH...]              run test_*.pv / *_test.pv files\n");
+    std::printf("  pyvor fmt [--check] FILE...       format source in place\n");
+    std::printf("  pyvor lsp                         language server (stdio, diagnostics)\n");
+    std::printf("  pyvor init [NAME]                 scaffold a project\n");
+    std::printf("  pyvor add <name|path|git-url>     install a package into .pyvor/packages\n");
+    std::printf("  pyvor install | remove <name> | list\n");
+}
+int main(int argc, char** argv) {
+    std::vector<std::string> av(argv + 1, argv + argc);
+    if (av.empty() || av[0] == "-h" || av[0] == "--help") { print_help(); return 0; }
+    if (av[0] == "-V" || av[0] == "--version") { std::printf("Pyvor %s\n", VERSION_STR); return 0; }
+    std::string cmd = av[0];
+    try {
+        if (cmd == "lsp") return cmd_lsp(std::vector<std::string>(av.begin() + 1, av.end()));
+        if (cmd == "fmt") return cmd_fmt(std::vector<std::string>(av.begin() + 1, av.end()));
+        if (cmd == "init") { cmd_init(std::vector<std::string>(av.begin() + 1, av.end())); return 0; }
+        if (cmd == "add") {
+            if (av.size() < 2) { std::fprintf(stderr, "usage: pyvor add <name|path|git-url>\n"); return 2; }
+            install_package(av[1]);
+            return 0;
+        }
+        if (cmd == "install") {
+            std::string root = find_project_for_cli();
+            auto mf = load_manifest(root);
+            if (mf.deps.empty()) { std::printf("no dependencies in pyvor.toml\n"); return 0; }
+            for (auto& kv : mf.deps) install_package(kv.second, false, root);
+            return 0;
+        }
+        if (cmd == "remove") {
+            if (av.size() < 2) { std::fprintf(stderr, "usage: pyvor remove <name>\n"); return 2; }
+            remove_package(av[1]);
+            return 0;
+        }
+        if (cmd == "list") { list_packages(); return 0; }
+        if (cmd == "test") return cmd_test(std::vector<std::string>(av.begin() + 1, av.end()));
+        if (cmd != "run" && cmd != "build" && cmd != "check") {
+            std::fprintf(stderr, "unknown command '%s' (expected run, build, check, test, init, add, install, remove, list, fmt or lsp)\n", cmd.c_str());
+            return 2;
+        }
+        if (av.size() < 2) { std::fprintf(stderr, "pyvor %s: missing FILE.pv\n", cmd.c_str()); return 2; }
+        std::string srcfile = av[1];
+        std::string out, emit_c, emit_llvm, opt = "2", target = "native";
+        bool json_mode = false, march_native = false, overflow_check = true;
+        for (size_t i = 2; i < av.size();) {
+            std::string a = av[i];
+            auto need = [&](const char* what) -> std::string {
+                if (i + 1 >= av.size()) throw PvError(std::string("missing value for ") + what);
+                return av[++i];
+            };
+            if (a == "-o") { out = need("-o"); i++; }
+            else if (a == "--emit-c") { emit_c = need("--emit-c"); i++; }
+            else if (a == "--target") { target = need("--target"); i++; }
+            else if (a == "--json") { json_mode = true; i++; }
+            else if (a == "--emit-llvm") { emit_llvm = need("--emit-llvm"); i++; }
+            else if (a == "--march=native") { march_native = true; i++; }
+            else if (a == "--march") {
+                std::string v = need("--march");
+                if (v != "native") { std::fprintf(stderr, "unsupported --march value '%s' (only 'native')\n", v.c_str()); return 2; }
+                march_native = true; i++;
+            } else if (a == "--overflow=wrap") { overflow_check = false; i++; }
+            else if (a == "--overflow=check") { overflow_check = true; i++; }
+            else if (a == "--overflow") {
+                std::string v = need("--overflow");
+                if (v == "wrap") overflow_check = false;
+                else if (v == "check") overflow_check = true;
+                else { std::fprintf(stderr, "unsupported --overflow value '%s' (expected wrap or check)\n", v.c_str()); return 2; }
+                i++;
+            } else if (a.rfind("-O", 0) == 0 && a.size() > 2) { opt = a.substr(2); i++; }
+            else { std::fprintf(stderr, "unknown option '%s'\n", a.c_str()); return 2; }
+        }
+        if (!file_exists(srcfile)) throw PvError("cannot read file '" + srcfile + "'");
+        if (cmd == "check") {
+            check_entry(srcfile);
+            if (json_mode) std::printf("{\"file\": \"%s\", \"ok\": true}\n", json_escape(srcfile).c_str());
+            else std::printf("OK %s: valid Pyvor (syntax + types)\n", srcfile.c_str());
+            return 0;
+        }
+        std::string c_code = compile_entry(srcfile, false, overflow_check);
+        if (!emit_llvm.empty())
+            write_file_str(emit_llvm, gen_llvm_ir(srcfile, opt, march_native, overflow_check));
+        if (target == "llvm") {
+            std::string exe = build_llvm_native(srcfile, out.empty() ? srcfile.substr(0, srcfile.rfind('.')) : out, opt, march_native, overflow_check);
+            std::printf("built %s\n", exe.c_str());
+            return 0;
+        }
+        if (!emit_c.empty()) write_file_str(emit_c, c_code);
+        if (target == "wasm") {
+            std::string emcc = which_program("emcc");
+            std::string clang = which_program("clang");
+            std::string tmpdir = fs::temp_directory_path().string();
+            std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
+            write_file_str(c_path, c_code);
+            if (!emcc.empty()) {
+                if (out.empty()) out = srcfile.substr(0, srcfile.rfind('.')) + ".wasm";
+                std::string o2;
+                int rc = run_cmd_capture(shell_quote(emcc) + " -O" + opt + " -std=gnu11 -o " + shell_quote(out) + " " + shell_quote(c_path), o2);
+                std::error_code ec; fs::remove(c_path, ec);
+                return rc;
+            }
+            if (!clang.empty()) {
+                if (out.empty()) out = srcfile.substr(0, srcfile.rfind('.')) + ".wasm";
+                std::string errs;
+                int rc = 1;
+                for (auto* tgt : {"wasm32-wasi", "wasm32-wasip1"}) {
+                    std::string o2;
+                    rc = run_cmd_capture(shell_quote(clang) + " --target=" + tgt + " -O" + opt + " -std=gnu11 -o " + shell_quote(out) + " " + shell_quote(c_path) + " -lm", o2);
+                    if (rc == 0) break;
+                    errs += "[" + std::string(tgt) + "] " + trim_str(o2) + "\n";
+                }
+                std::error_code ec; fs::remove(c_path, ec);
+                if (rc != 0) throw PvError("WebAssembly compilation failed (install emcc, or clang + wasi-libc):\n" + errs);
+                return 0;
+            }
+            throw PvError("WebAssembly target needs emcc or clang installed (the portable C backend was emitted; install emcc/clang, or use --emit-c)");
+        }
+        if (cmd == "run") {
+            if (out.empty()) out = (fs::temp_directory_path() / ("pyvor_run_" + std::to_string((long long)getpid()))).string();
+            build_c(c_code, out, opt, march_native, overflow_check);
+            int rc = std::system(shell_quote(abs_path(out)).c_str());
+            std::error_code ec; fs::remove(out, ec);
+            return rc == -1 ? 1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : rc);
+        }
+        if (out.empty()) out = srcfile.substr(0, srcfile.rfind('.'));
+        build_c(c_code, out, opt, march_native, overflow_check);
+        std::printf("built %s\n", out.c_str());
+        return 0;
+    } catch (PvError& e) {
+        std::fprintf(stderr, "%s: error: %s\n", cmd.c_str(), e.msg.c_str());
+        return 1;
+    }
+}

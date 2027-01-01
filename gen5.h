@@ -1,0 +1,176 @@
+#pragma once
+#include "gen4.h"
+
+inline std::pair<std::string,Ty*> Gen::gen_binop(const std::string& op, const std::string& lc0, Ty* lt, const std::string& rc0, Ty* rt, int line) {
+    std::string lc = lc0, rc = rc0;
+    if (op == "and" || op == "or") {
+        std::string sym = op == "and" ? "&&" : "||";
+        return {"(((" + lc + ") != 0) " + sym + " ((" + rc + ") != 0))", Tnew("bool")};
+    }
+    if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+        if (deref(lt)->kind == "str" && deref(rt)->kind == "str") {
+            std::string sym = op == "==" ? "== 0" : op == "!=" ? "!= 0" : op == "<" ? "< 0" : op == "<=" ? "<= 0" : op == ">" ? "> 0" : ">= 0";
+            return {"(pv_scmp(" + lc + ", " + rc + ") " + sym + ")", Tnew("bool")};
+        }
+        if (deref(lt)->kind == "dict" && deref(rt)->kind == "dict") {
+            std::string eq = map_prefix(deref(lt)) + "eq(" + lc + ", " + rc + ")";
+            if (op == "==") return {"(" + eq + ")", Tnew("bool")};
+            if (op == "!=") return {"(!(" + eq + "))", Tnew("bool")};
+            throw PvError("dicts only support == and != comparisons", line);
+        }
+        if (deref(lt)->kind == "enum" && deref(rt)->kind == "enum") {
+            std::string eqfn = "pv_enum_" + san_name(deref(lt)->cls) + "_eq";
+            if (op == "==") return {"(" + eqfn + "(" + lc + ", " + rc + "))", Tnew("bool")};
+            if (op == "!=") return {"(!" + eqfn + "(" + lc + ", " + rc + "))", Tnew("bool")};
+            throw PvError("enums only support == and != comparisons", line);
+        }
+        if (deref(lt)->kind == "list" && deref(rt)->kind == "list") {
+            std::string eq = vec_prefix(deref(lt)->elem) + "eq(" + lc + ", " + rc + ")";
+            if (op == "==") return {"(" + eq + ")", Tnew("bool")};
+            if (op == "!=") return {"(!(" + eq + "))", Tnew("bool")};
+            throw PvError("lists only support == and != comparisons", line);
+        }
+        if (deref(lt)->kind == "float" || deref(rt)->kind == "float") {
+            lc = _promote(lc, lt, Tnew("float"));
+            rc = _promote(rc, rt, Tnew("float"));
+        }
+        return {"((" + lc + ") " + op + " (" + rc + "))", Tnew("bool")};
+    }
+    if (op == "+" && deref(lt)->kind == "str")
+        return {"pv_scat(" + lc + ", " + rc + ")", Tnew("str")};
+    if (op == "+" && deref(lt)->kind == "list")
+        return {vec_prefix(deref(lt)->elem) + "cat(" + lc + ", " + rc + ")", lt};
+    if (op == "/")
+        return {"(((double)(" + lc + ")) / ((double)(" + rc + ")))", Tnew("float")};
+    if (op == "//") {
+        if (deref(lt)->kind == "float" || deref(rt)->kind == "float")
+            return {"pv_fdiv_floor(" + _promote(lc, lt, Tnew("float")) + ", " + _promote(rc, rt, Tnew("float")) + ")", Tnew("float")};
+        return {"pv_idiv_floor(" + lc + ", " + rc + ")", Tnew("int")};
+    }
+    if (op == "%") {
+        if (deref(lt)->kind == "float" || deref(rt)->kind == "float")
+            return {"pv_fmod_floor(" + _promote(lc, lt, Tnew("float")) + ", " + _promote(rc, rt, Tnew("float")) + ")", Tnew("float")};
+        return {"pv_imod_floor(" + lc + ", " + rc + ")", Tnew("int")};
+    }
+    if (deref(lt)->kind == "float" || deref(rt)->kind == "float") {
+        lc = _promote(lc, lt, Tnew("float"));
+        rc = _promote(rc, rt, Tnew("float"));
+        return {"((" + lc + ") " + op + " (" + rc + "))", Tnew("float")};
+    }
+    if (overflow_check && (op == "+" || op == "-" || op == "*")) {
+        std::string fn = op == "+" ? "pv_add_i64" : op == "-" ? "pv_sub_i64" : "pv_mul_i64";
+        return {fn + "(" + lc + ", " + rc + ")", Tnew("int")};
+    }
+    return {"((" + lc + ") " + op + " (" + rc + "))", Tnew("int")};
+}
+inline std::pair<std::string,Ty*> Gen::gen_binop_expr(Node* e) {
+    auto l = gen_expr(e->f["l"]);
+    auto r = gen_expr(e->f["r"]);
+    return gen_binop(e->op, l.first, l.second, r.first, r.second, e->line);
+}
+inline std::pair<std::string,Ty*> Gen::gen_construct(const std::string& qual, std::vector<Node*>& args, Node* e) {
+    (void)e;
+    auto* ci = checker->classes[qual];
+    std::vector<std::string> codes;
+    for (size_t i = 0; i < args.size(); i++) {
+        auto pr = gen_expr(args[i]);
+        Ty* fty = i < ci->fields_conc.size() ? std::get<1>(ci->fields_conc[i]) : pr.second;
+        codes.push_back(_copy_for_assign(pr.first, fty, args[i]));
+    }
+    for (size_t i = codes.size(); i < ci->fields_conc.size(); i++) {
+        Node* dexpr = std::get<2>(ci->fields_conc[i]);
+        codes.push_back(dexpr ? gen_expr(dexpr).first : zero_expr(std::get<1>(ci->fields_conc[i])));
+    }
+    return {"pv_new_" + san_name(qual) + "(" + join_strs(codes, ", ") + ")", Tnew("class", nullptr, nullptr, qual)};
+}
+inline std::pair<std::string,Ty*> Gen::_gen_enum_construct(Node* e) {
+    std::string eq = e->enum_variant_qual;
+    int idx = e->enum_variant_idx;
+    auto& fields = checker->enums[eq].variants[idx].second;
+    std::string etname = "PvEnum_" + san_name(eq);
+    if (fields.empty())
+        return {"((" + etname + "){" + std::to_string(idx) + "})", Tnew("enum", nullptr, nullptr, eq)};
+    std::vector<std::string> codes;
+    for (size_t i = 0; i < e->child.size(); i++) {
+        auto pr = gen_expr(e->child[i]);
+        std::string ac = _copy_for_assign(pr.first, pr.second, e->child[i]);
+        ac = _retain_if_borrowed_str(ac, pr.second, e->child[i]);
+        codes.push_back(ac);
+    }
+    // C compound literal: ((PvEnum_X){idx, {.vN = {c1, c2}}})
+    std::string code = "((" + etname + "){" + std::to_string(idx) + ", {.v" + std::to_string(idx) + " = {" + join_strs(codes, ", ") + "}}})";
+    return {code, Tnew("enum", nullptr, nullptr, eq)};
+}
+inline std::pair<std::string,Ty*> Gen::gen_user_member_call(Node* e) {
+    std::string modname, member;
+    if (e->k == "method") { modname = e->f["obj"]->name; member = e->name; }
+    else { modname = e->f["fn"]->f["obj"]->name; member = e->f["fn"]->name; }
+    std::string target = cur_aliases[modname].second;
+    std::string qual = !e->inst_qual.empty() ? e->inst_qual : target + "." + member;
+    auto cit = checker->classes.find(qual);
+    if (cit != checker->classes.end() || checker->class_templates.count(qual))
+        return gen_construct(qual, e->child, e);
+    auto fit = checker->funcs.find(qual);
+    if (fit != checker->funcs.end()) {
+        auto* fi = fit->second;
+        return {_emit_call(fi->node->cname, {}, e->child, fi->sig_p, fi->sig_r), fi->sig_r};
+    }
+    throw PvError("codegen: unknown member '" + member + "' in module '" + target + "'", e->line);
+}
+inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
+    if (!e->enum_variant_qual.empty() || e->enum_variant_idx >= 0) {
+        // enum_variant_idx==0 is a valid variant with qual set; qual empty means not enum
+        if (!e->enum_variant_qual.empty()) return _gen_enum_construct(e);
+    }
+    Node* fn = e->f["fn"];
+    if (fn->k == "attr") return gen_user_member_call(e);
+    std::string name = fn->name;
+    if (name == "assert" || name == "assert_eq" || name == "assert_ne")
+        return {"0", Tnew("void")};
+    std::vector<Ty*> arg_tys;
+    std::vector<std::string> arg_codes;
+    for (auto* a : e->child) { auto pr = gen_expr(a); arg_codes.push_back(pr.first); arg_tys.push_back(pr.second); }
+    if (name == "print") return {"0", Tnew("void")};
+    if (name == "len") {
+        Ty* at = arg_tys[0];
+        if (at->kind == "str" || at->kind == "list" || at->kind == "dict")
+            return {"(" + arg_codes[0] + ").n", Tnew("int")};
+        if (at->kind == "builder") return {"(" + arg_codes[0] + ").n", Tnew("int")};
+        throw PvError("codegen: len() of non-string/non-list/non-dict", e->line);
+    }
+    if (name == "int") {
+        if (deref(arg_tys[0])->kind == "str") return {"pv_to_i64(" + arg_codes[0] + ")", Tnew("int")};
+        return {"((int64_t)(" + arg_codes[0] + "))", Tnew("int")};
+    }
+    if (name == "float") {
+        if (deref(arg_tys[0])->kind == "str") return {"pv_to_f64(" + arg_codes[0] + ")", Tnew("float")};
+        return {"((double)(" + arg_codes[0] + "))", Tnew("float")};
+    }
+    if (name == "bool") {
+        Ty* at = arg_tys[0];
+        if (at->kind == "str" || at->kind == "list" || at->kind == "dict" || at->kind == "builder")
+            return {"((" + arg_codes[0] + ").n != 0)", Tnew("bool")};
+        if (at->kind == "class") return {"((" + arg_codes[0] + ") != NULL)", Tnew("bool")};
+        return {"((" + arg_codes[0] + ") != 0)", Tnew("bool")};
+    }
+    if (name == "str") return {tostr_fn(arg_tys[0]) + "(" + arg_codes[0] + ")", Tnew("str")};
+    if (name == "flush") return {"(fflush(stdout), 0)", Tnew("void")};
+    if (name == "abs") {
+        if (deref(arg_tys[0])->kind == "float") return {"fabs(" + arg_codes[0] + ")", Tnew("float")};
+        return {"pv_abs_i64(" + arg_codes[0] + ")", Tnew("int")};
+    }
+    if (name == "input") {
+        if (!arg_codes.empty())
+            return {"(pv_print_str(" + arg_codes[0] + "), fflush(stdout), pv_read_line())", Tnew("str")};
+        return {"pv_read_line()", Tnew("str")};
+    }
+    std::string qual = !e->inst_qual.empty() ? e->inst_qual : (cur_prefix.empty() ? name : cur_prefix + "." + name);
+    if (checker->classes.count(qual) || checker->class_templates.count(qual))
+        return gen_construct(qual, e->child, e);
+    auto fit = checker->funcs.find(qual);
+    if (fit != checker->funcs.end()) {
+        auto* fi = fit->second;
+        return {_emit_call(fi->node->cname, {}, e->child, fi->sig_p, fi->sig_r), fi->sig_r};
+    }
+    throw PvError("codegen: unknown function '" + name + "'", e->line);
+}
