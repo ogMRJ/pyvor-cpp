@@ -19,6 +19,7 @@ jobs:
         run: PYVOR=$GITHUB_WORKSPACE/pyvorc bash tests/run_regression.sh
   macos:
     runs-on: macos-latest
+    continue-on-error: true  # GitHub-hosted macOS arm64 capacity is occasionally unavailable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4

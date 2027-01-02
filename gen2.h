@@ -85,25 +85,25 @@ inline std::string Gen::vec_helper_defs() {
             out.push_back("static inline " + vtname + " " + pre + "vadd(" + vtname + " a, " + vtname + " b) {\n"
                 "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                 "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + b.d[i]; }\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vadd(a.d, b.d, r.d, a.n); }\n"
                 "    return r;\n}");
             out.push_back("static inline " + vtname + " " + pre + "vmul(" + vtname + " a, " + vtname + " b) {\n"
                 "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                 "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * b.d[i]; }\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vmul(a.d, b.d, r.d, a.n); }\n"
                 "    return r;\n}");
             out.push_back("static inline " + vtname + " " + pre + "vadd_scalar(" + vtname + " a, double s) {\n"
                 "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] + s; }\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vadd_scalar(a.d, s, r.d, a.n); }\n"
                 "    return r;\n}");
             out.push_back("static inline " + vtname + " " + pre + "vmul_scalar(" + vtname + " a, double s) {\n"
                 "    " + vtname + " r; r.n = a.n; r.cap = a.n; r.d = NULL;\n"
-                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); for (int64_t i = 0; i < a.n; i++) r.d[i] = a.d[i] * s; }\n"
+                "    if (a.n > 0) { r.d = (double*)malloc((size_t)a.n * sizeof(double)); pv_simd_vmul_scalar(a.d, s, r.d, a.n); }\n"
                 "    return r;\n}");
             out.push_back("static inline double " + pre + "vdot(" + vtname + " a, " + vtname + " b) {\n"
                 "    if (a.n != b.n) pv_bounds_fail(\"simd operands must have the same length\");\n"
                 "    double s = 0.0;\n"
-                "    for (int64_t i = 0; i < a.n; i++) s += a.d[i] * b.d[i];\n"
+                "    s = pv_simd_vdot(a.d, b.d, a.n);\n"
                 "    return s;\n}");
             out.push_back("static inline double " + pre + "vsum(" + vtname + " v) {\n"
                 "    double s = 0.0;\n"

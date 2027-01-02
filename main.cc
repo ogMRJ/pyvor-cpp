@@ -7,6 +7,14 @@
 #define WEXITSTATUS(st) ((st) & 0xff)
 #endif
 #endif
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#else
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -280,7 +288,7 @@ static std::string compile_entry(const std::string& entry_path, bool test_mode =
     auto prog = load_program(entry_path);
     std::string cache_path;
     try {
-        std::string buf = "pyvor-src-v9-taskfree2";
+        std::string buf = "pyvor-src-v13-simd";
         buf += test_mode ? "test" : "prog";
         buf += overflow_check ? "check" : "wrap";
         buf += debug_mode ? "debug" : "nodebug";
@@ -1718,18 +1726,106 @@ static void print_help() {
     std::printf("  pyvor fmt [--check] FILE...       format source in place\n");
     std::printf("  pyvor lsp                         language server (stdio, diagnostics)\n");
     std::printf("  pyvor repl                        interactive REPL\n");
-    std::printf("  pyvor debug FILE.pv [-- USERARGS...]  debug (b <line>, s, c, p <var>, q)\n");
+    std::printf("  pyvor debug FILE.pv [-- USERARGS...]  debug (b <line>, s, c, p <var>, w <var>, bt, q)\n");
     std::printf("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory\n");
+    std::printf("  pyvor registry serve <regdir> [--port N]  host a registry over HTTP\n");
     std::printf("  pyvor init [NAME]                 scaffold a project\n");
     std::printf("  pyvor add <name|path|git-url>     install a package into .pyvor/packages\n");
     std::printf("  pyvor install | remove <name> | list\n");
 }
+// Minimal self-hostable Pyvor registry HTTP server (no Python required).
+static int cmd_registry(const std::vector<std::string>& args) {
+    if (args.empty() || args[0] != "serve") {
+        std::fprintf(stderr, "usage: pyvor registry serve <registry-dir> [--port N]\n");
+        return 2;
+    }
+    std::string regdir;
+    int port = 8787;
+    for (size_t i = 1; i < args.size();) {
+        if (args[i] == "--port" && i + 1 < args.size()) {
+            try { port = std::stoi(args[++i]); } catch (...) { throw PvError("registry --port must be an integer"); }
+            i++;
+        } else if (regdir.empty()) { regdir = args[i++]; }
+        else throw PvError("unexpected registry argument '" + args[i] + "'");
+    }
+    if (regdir.empty() || !dir_exists(regdir)) throw PvError("registry directory not found: " + regdir);
+    std::error_code ec;
+    std::string root = fs::weakly_canonical(fs::path(regdir), ec).string();
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) throw PvError("cannot create registry socket");
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr*)&addr, sizeof addr) != 0 || listen(srv, 32) != 0) {
+        close(srv);
+        throw PvError("cannot bind registry server on 127.0.0.1:" + std::to_string(port));
+    }
+    std::printf("Pyvor registry serving %s at http://127.0.0.1:%d\n", root.c_str(), port);
+    std::fflush(stdout);
+    while (true) {
+        int client = accept(srv, nullptr, nullptr);
+        if (client < 0) continue;
+        char req[8192];
+        int got = recv(client, req, sizeof req - 1, 0);
+        if (got <= 0) { close(client); continue; }
+        req[got] = '\0';
+        std::string line(req);
+        auto sp1 = line.find(' ');
+        std::string path = "404";
+        if (line.rfind("GET ", 0) == 0 && sp1 != std::string::npos) {
+            auto sp2 = line.find(' ', sp1 + 1);
+            path = line.substr(sp1 + 1, sp2 == std::string::npos ? sp2 : sp2 - sp1 - 1);
+        }
+        // Strip query and percent-decode basic escapes; reject traversal.
+        auto qpos = path.find('?');
+        if (qpos != std::string::npos) path = path.substr(0, qpos);
+        std::string decoded;
+        for (size_t i = 0; i < path.size(); i++) {
+            if (path[i] == '%' && i + 2 < path.size() && std::isxdigit((unsigned char)path[i+1]) && std::isxdigit((unsigned char)path[i+2])) {
+                auto hexv = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c >= 'a' && c <= 'f' ? c - 'a' + 10 : c - 'A' + 10); };
+                decoded += (char)(hexv(path[i+1]) * 16 + hexv(path[i+2]));
+                i += 2;
+            } else decoded += path[i];
+        }
+        while (!decoded.empty() && decoded[0] == '/') decoded.erase(decoded.begin());
+        std::string target = fs::weakly_canonical(fs::path(root) / decoded, ec).string();
+        std::string body;
+        std::string status = "404 Not Found";
+        if (decoded.find("..") == std::string::npos &&
+            (target == root || target.compare(0, root.size() + 1, root + "/") == 0) &&
+            file_exists(target)) {
+            std::ifstream in(target, std::ios::binary);
+            std::stringstream ss; ss << in.rdbuf();
+            body = ss.str();
+            status = "200 OK";
+        }
+        std::string ctype = target.size() > 5 && target.substr(target.size() - 5) == ".json" ? "application/json" : "text/plain; charset=utf-8";
+        std::string resp = "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype +
+                           "\r\nContent-Length: " + std::to_string(body.size()) +
+                           "\r\nConnection: close\r\n\r\n" + body;
+        size_t sent = 0;
+        while (sent < resp.size()) {
+            int n = send(client, resp.data() + sent, (int)(resp.size() - sent), 0);
+            if (n <= 0) break;
+            sent += (size_t)n;
+        }
+        close(client);
+    }
+    close(srv);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> av(argv + 1, argv + argc);
     if (av.empty() || av[0] == "-h" || av[0] == "--help") { print_help(); return 0; }
     if (av[0] == "-V" || av[0] == "--version") { std::printf("Pyvor %s\n", VERSION_STR); return 0; }
     std::string cmd = av[0];
     try {
+        if (cmd == "registry") return cmd_registry(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "publish") return cmd_publish(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "debug") return cmd_debug(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "repl") return cmd_repl(std::vector<std::string>(av.begin() + 1, av.end()));

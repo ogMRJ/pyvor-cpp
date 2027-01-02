@@ -1,6 +1,91 @@
 #pragma once
 #include <string>
 static const char* SCALAR_HELPERS = R"PYVORHELP(
+#if defined(__GNUC__) || defined(__clang__)
+typedef double pv_f64x2 __attribute__((vector_size(16)));
+#else
+typedef double pv_f64x2[2];
+#endif
+static inline void pv_simd_vadd(const double* a, const double* b, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        vr = va + vb;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] + b[i];
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] + b[i];
+#endif
+}
+static inline void pv_simd_vmul(const double* a, const double* b, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        vr = va * vb;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] * b[i];
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] * b[i];
+#endif
+}
+static inline void pv_simd_vadd_scalar(const double* a, double s, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    pv_f64x2 vs = {s, s};
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        vr = va + vs;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] + s;
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] + s;
+#endif
+}
+static inline void pv_simd_vmul_scalar(const double* a, double s, double* r, int64_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    int64_t i = 0;
+    pv_f64x2 vs = {s, s};
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vr;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        vr = va * vs;
+        __builtin_memcpy(r + i, &vr, sizeof vr);
+    }
+    for (; i < n; i++) r[i] = a[i] * s;
+#else
+    for (int64_t i = 0; i < n; i++) r[i] = a[i] * s;
+#endif
+}
+static inline double pv_simd_vdot(const double* a, const double* b, int64_t n) {
+    double s = 0.0;
+#if defined(__GNUC__) || defined(__clang__)
+    pv_f64x2 acc = {0.0, 0.0};
+    int64_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        pv_f64x2 va, vb;
+        __builtin_memcpy(&va, a + i, sizeof va);
+        __builtin_memcpy(&vb, b + i, sizeof vb);
+        acc += va * vb;
+    }
+    double lanes[2];
+    __builtin_memcpy(lanes, &acc, sizeof acc);
+    s = lanes[0] + lanes[1];
+    for (; i < n; i++) s += a[i] * b[i];
+#else
+    for (int64_t i = 0; i < n; i++) s += a[i] * b[i];
+#endif
+    return s;
+}
 #define PV_STR_MAGIC ((int64_t)0x5056535452524343LL)
 static PvStr pv_str_alloc(int64_t n) {
     char* base = (char*)malloc((size_t)n + 17);
@@ -668,6 +753,18 @@ static PvScopeHolder* pv_scope_enter(void) {
 static int pv_dbg_breaks[100000];
 static int pv_dbg_step = 1;
 static char pv_dbg_cmd[256];
+static char pv_dbg_watch[16][64];
+static char pv_dbg_wval[16][512];
+static int pv_dbg_nwatch = 0;
+static const char* pv_dbg_frames[256];
+static int pv_dbg_depth = 0;
+static void pv_dbg_enter(const char* name) {
+    if (pv_dbg_depth < 256) pv_dbg_frames[pv_dbg_depth++] = name;
+}
+static void pv_dbg_leave(void) { if (pv_dbg_depth > 0) pv_dbg_depth--; }
+#if defined(__GNUC__) || defined(__clang__)
+static void pv_dbg_anchor_cleanup(void* p) { (void)p; pv_dbg_leave(); }
+#endif
 static int pv_dbg_should_stop(int line) {
     if (pv_dbg_step) return 1;
     return line >= 0 && line < 100000 && pv_dbg_breaks[line];
@@ -676,6 +773,28 @@ static void pv_dbg_prompt(void) {
     printf("debug> "); fflush(stdout);
     if (!fgets(pv_dbg_cmd, sizeof pv_dbg_cmd, stdin)) { strcpy(pv_dbg_cmd, "q"); return; }
     pv_dbg_cmd[strcspn(pv_dbg_cmd, "\n")] = '\0';
+}
+static void pv_dbg_backtrace(void) {
+    for (int i = pv_dbg_depth - 1; i >= 0; i--)
+        printf("  #%d %s\n", pv_dbg_depth - 1 - i, pv_dbg_frames[i]);
+    if (pv_dbg_depth == 0) printf("  (no frames)\n");
+}
+static const char* pv_dbg_str(PvStr s, char* buf, size_t cap) {
+    int64_t n = s.n < (int64_t)cap - 1 ? s.n : (int64_t)cap - 1;
+    if (n > 0 && s.p) memcpy(buf, s.p, (size_t)n);
+    buf[n] = '\0';
+    return buf;
+}
+static void pv_dbg_set_watch(const char* name, const char* val) {
+    for (int i = 0; i < pv_dbg_nwatch; i++)
+        if (!strcmp(pv_dbg_watch[i], name)) { strcpy(pv_dbg_wval[i], val); printf("watching %s\n", name); return; }
+    if (pv_dbg_nwatch >= 16) { printf("too many watchpoints\n"); return; }
+    strncpy(pv_dbg_watch[pv_dbg_nwatch], name, 63);
+    pv_dbg_watch[pv_dbg_nwatch][63] = '\0';
+    strncpy(pv_dbg_wval[pv_dbg_nwatch], val, 511);
+    pv_dbg_wval[pv_dbg_nwatch][511] = '\0';
+    pv_dbg_nwatch++;
+    printf("watching %s\n", name);
 }
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;

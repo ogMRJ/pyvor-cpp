@@ -141,10 +141,38 @@ inline std::vector<std::string> Gen::_debug_hook_lines(Node* s, const std::strin
     if (!var_tys.empty()) out.push_back(ind + "            else printf(\"no such variable\\n\");");
     else out.push_back(ind + "            printf(\"no such variable\\n\");");
     out.push_back(ind + "        }");
+    out.push_back(ind + "        else if (!strcmp(pv_dbg_cmd, \"bt\")) { pv_dbg_backtrace(); }");
+    out.push_back(ind + "        else if (!strncmp(pv_dbg_cmd, \"w \", 2)) {");
+    bool wfirst = true;
+    for (auto& kv : var_tys) {
+        out.push_back(ind + "            " + std::string(wfirst ? "if" : "else if") +
+                      " (!strcmp(pv_dbg_cmd + 2, \"" + kv.first + "\")) { char _pv_wb[512]; pv_dbg_set_watch(\"" + kv.first +
+                      "\", pv_dbg_str(" + tostr_fn(kv.second) + "(v_" + kv.first + "), _pv_wb, sizeof _pv_wb)); }");
+        wfirst = false;
+    }
+    out.push_back(ind + "            else printf(\"no such variable\\n\");");
+    out.push_back(ind + "        }");
     out.push_back(ind + "        else if (pv_dbg_cmd[0] == 'q') exit(0);");
-    out.push_back(ind + "        else printf(\"commands: c continue, s step, b <line>, p <var>, q quit\\n\");");
+    out.push_back(ind + "        else printf(\"commands: c continue, s step, b <line>, p <var>, w <var>, bt, q quit\\n\");");
     out.push_back(ind + "    }");
     out.push_back(ind + "} }");
+    if (!var_tys.empty()) {
+        out.push_back(ind + "if (!pv_dbg_step && pv_dbg_nwatch > 0) {");
+        out.push_back(ind + "    char _pv_dbuf[512];");
+        for (auto& kv : var_tys) {
+            out.push_back(ind + "    { char _pv_wb[512]; snprintf(_pv_dbuf, sizeof _pv_dbuf, \"%s\", pv_dbg_str(" +
+                          tostr_fn(kv.second) + "(v_" + kv.first + "), _pv_wb, sizeof _pv_wb));");
+            out.push_back(ind + "        for (int _pv_wi = 0; _pv_wi < pv_dbg_nwatch; _pv_wi++) {");
+            out.push_back(ind + "            if (!strcmp(pv_dbg_watch[_pv_wi], \"" + kv.first + "\") && strcmp(pv_dbg_wval[_pv_wi], _pv_dbuf)) {");
+            out.push_back(ind + "                strcpy(pv_dbg_wval[_pv_wi], _pv_dbuf);");
+            out.push_back(ind + "                printf(\"watch " + kv.first + " changed to %s\\n\", _pv_dbuf);");
+            out.push_back(ind + "                pv_dbg_step = 1;");
+            out.push_back(ind + "            }");
+            out.push_back(ind + "        }");
+            out.push_back(ind + "    }");
+        }
+        out.push_back(ind + "}");
+    }
     return out;
 }
 
@@ -634,7 +662,14 @@ inline std::string Gen::gen_function(Node* fd) {
         if (kk == "list" || kk == "dict" || kk == "builder") cur_ptr_params.insert(fd->params[i].name);
     }
     std::vector<std::string> lines;
-    lines.push_back("static " + c_type(ret) + " " + (fd->cname.empty() ? "pv_fn_" + fd->name : fd->cname) + "(" + (ps.empty() ? std::string("void") : ps) + ") {");
+    std::string cname = fd->cname.empty() ? "pv_fn_" + fd->name : fd->cname;
+    lines.push_back("static " + c_type(ret) + " " + cname + "(" + (ps.empty() ? std::string("void") : ps) + ") {");
+    if (debug_mode) {
+        lines.push_back("    pv_dbg_enter(\"" + c_escape(fd->qualname.empty() ? fd->name : fd->qualname) + "\");");
+        lines.push_back("#if defined(__GNUC__) || defined(__clang__)");
+        lines.push_back("    __attribute__((cleanup(pv_dbg_anchor_cleanup))) int _pv_dbg_anchor = 0; (void)_pv_dbg_anchor;");
+        lines.push_back("#endif");
+    }
     std::set<std::string> pnames;
     for (auto& p : fd->params) pnames.insert(p.name);
     if (fi) {
@@ -721,6 +756,7 @@ inline std::string Gen::generate() {
     cur_aliases = entry ? entry->aliases : std::map<std::string,std::pair<std::string,std::string>>{};
     cur_ptr_params.clear();
     std::vector<std::string> lines = {"int main(int argc, char** argv) {", "    pv_argc = argc; pv_argv = argv;"};
+    if (debug_mode) lines.push_back("    pv_dbg_enter(\"main\");");
     std::string main_part;
     if (test_mode) {
         std::vector<Node*> tests;
