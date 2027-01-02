@@ -291,6 +291,7 @@ struct Checker {
     }
     Ty* _call_generic(const std::string& qual, std::vector<Node*>& args, int line, Node* call_node = nullptr);
     std::string _instantiate_trait_method(const std::string& cq, const std::string& mname, const std::vector<std::string>& tps, std::map<std::string,Ty*>& subst, int line);
+    std::vector<std::tuple<std::string, Ty*, Node*>> _template_fields(const std::string& qual, std::set<std::string> seen);
     std::string _resolve_enum_name(const std::string& name) {
         for (auto cand : { _qual(cur_prefix, name), name })
             if (enums.count(cand)) return cand;

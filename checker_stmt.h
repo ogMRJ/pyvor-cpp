@@ -203,6 +203,8 @@ static Node* clone_node(Node* n) {
     c->retann = clone_ann(n->retann);
     for (auto& prm : n->params) c->params.push_back({prm.name, clone_ann(prm.ann), prm.line});
     for (auto& fl : n->fields) c->fields.push_back({std::get<0>(fl), clone_ann(std::get<1>(fl)), std::get<2>(fl)});
+    for (auto* a : n->targs) c->targs.push_back(clone_ann(a));
+    c->is_async = n->is_async; c->trait_insts = n->trait_insts;
     for (auto& fl : n->rfields) c->rfields.push_back({std::get<0>(fl), copy_ty(std::get<1>(fl)), std::get<2>(fl)});
     for (auto& kv : n->f) c->f[kv.first] = clone_node(kv.second);
     for (auto* x : n->child) c->child.push_back(clone_node(x));
@@ -214,7 +216,6 @@ static Node* clone_node(Node* n) {
 
 inline std::string Checker::_instantiate_class(const std::string& tq, std::vector<Ty*> arg_tys, int line) {
     auto& tpl = class_templates[tq];
-    if (!tpl.node->name2.empty()) throw PvError("generic templates with base classes are not supported yet", line);
     std::vector<std::string> keyparts;
     for (auto* a : arg_tys) keyparts.push_back(show_ty(a));
     auto key = std::make_pair(tq, keyparts);
@@ -233,14 +234,56 @@ inline std::string Checker::_instantiate_class(const std::string& tq, std::vecto
     cur_prefix = tpl.prefix;
     for (auto& kv : subst) cur_subst[kv.first] = kv.second;
     try {
+        std::string base_qual;
         std::vector<std::tuple<std::string,Ty*,Node*>> fields;
+        if (!node_copy->name2.empty()) {
+            if (!node_copy->targs.empty()) {
+                std::set<std::string> tnames;
+                for (auto& kv : class_templates) tnames.insert(kv.first);
+                std::string btq = _resolve_named(node_copy->name2, tnames);
+                if (btq.empty()) throw PvError("unknown generic base class '" + node_copy->name2 + "'", line);
+                auto& btpl = class_templates[btq];
+                if (node_copy->targs.size() != btpl.tparams.size())
+                    throw PvError("generic base '" + node_copy->name2 + "' takes " + std::to_string(btpl.tparams.size()) + " type argument(s), got " + std::to_string(node_copy->targs.size()), line);
+                std::vector<Ty*> barg_tys;
+                for (auto* a : node_copy->targs) barg_tys.push_back(_ann_ty(a, line));
+                base_qual = _instantiate_class(btq, barg_tys, line);
+            } else {
+                std::set<std::string> cnames;
+                for (auto& kv : classes) cnames.insert(kv.first);
+                base_qual = _resolve_named(node_copy->name2, cnames);
+                if (base_qual.empty()) {
+                    std::set<std::string> tnames2;
+                    for (auto& kv : class_templates) tnames2.insert(kv.first);
+                    if (!_resolve_named(node_copy->name2, tnames2).empty())
+                        throw PvError("generic base '" + node_copy->name2 + "' needs type arguments (e.g. " + node_copy->name2.substr(node_copy->name2.rfind('.') == std::string::npos ? 0 : node_copy->name2.rfind('.') + 1) + "[int])", line);
+                    throw PvError("unknown base class '" + node_copy->name2 + "'", line);
+                }
+            }
+            if (base_qual == conc) throw PvError("a class cannot inherit from itself", line);
+            fields = _effective_fields(base_qual, {});
+        }
+        std::set<std::string> inherited;
+        bool seen_default = false;
+        for (auto& f : fields) {
+            inherited.insert(std::get<0>(f));
+            if (std::get<2>(f)) seen_default = true;
+        }
         for (auto* item : node_copy->child) {
-            if (item->k == "annassign")
-                fields.push_back({item->name, _ann_ty(item->ann, item->line), item->has_expr ? item->f["expr"] : nullptr});
+            if (item->k == "annassign") {
+                if (inherited.count(item->name))
+                    throw PvError("field '" + item->name + "' is already defined in a base class of '" + conc.substr(conc.rfind('.') == std::string::npos ? 0 : conc.rfind('.') + 1) + "'", item->line);
+                Node* dexpr = item->has_expr ? item->f["expr"] : nullptr;
+                if (!dexpr && seen_default)
+                    throw PvError("fields with defaults must come last in a class (including inherited fields)", item->line);
+                if (dexpr) seen_default = true;
+                fields.push_back({item->name, _ann_ty(item->ann, item->line), dexpr});
+                inherited.insert(item->name);
+            }
         }
         auto* cinfo = new ClassInfo();
         cinfo->node = node_copy; cinfo->prefix = tpl.prefix; cinfo->fields = fields;
-        cinfo->own_fields = fields; cinfo->fields_ready = true;
+        cinfo->own_fields = fields; cinfo->fields_ready = true; cinfo->base = base_qual;
         classes[conc] = cinfo;
         for (auto* item : node_copy->child) {
             if (item->k != "funcdef") continue;
@@ -258,6 +301,19 @@ inline std::string Checker::_instantiate_class(const std::string& tq, std::vecto
             _validate_needs(item);
             auto* fi = new FuncInfo(); fi->node = item; fi->prefix = conc; fi->param_tys = ptys; fi->ret_ty = rt;
             cinfo->methods[item->name] = fi;
+        }
+        if (!base_qual.empty()) {
+            for (auto& mkv : cinfo->methods) {
+                auto found = _lookup_method(base_qual, mkv.first);
+                if (!found.second) continue;
+                auto* binfo = found.second;
+                auto* minfo = mkv.second;
+                if (binfo->param_tys.size() != minfo->param_tys.size())
+                    throw PvError("override of '" + mkv.first + "' must take the same number of arguments as the base method", minfo->node->line);
+                for (size_t i = 0; i < binfo->param_tys.size(); i++)
+                    unify(binfo->param_tys[i], minfo->param_tys[i], minfo->node->line, "override of '" + mkv.first + "' parameter type mismatch");
+                unify(binfo->ret_ty, minfo->ret_ty, minfo->node->line, "override of '" + mkv.first + "' return type mismatch");
+            }
         }
         _check_class_body(node_copy);
     } catch (...) {
@@ -345,19 +401,52 @@ inline Ty* Checker::_call_generic(const std::string& qual, std::vector<Node*>& a
     return ret_ty;
 }
 
+inline std::vector<std::tuple<std::string,Ty*,Node*>> Checker::_template_fields(const std::string& qual, std::set<std::string> seen) {
+    auto& tpl = class_templates[qual];
+    Node* node = tpl.node;
+    seen.insert(qual);
+    std::vector<std::tuple<std::string,Ty*,Node*>> fields;
+    if (!node->name2.empty()) {
+        if (!node->targs.empty()) {
+            std::set<std::string> tnames;
+            for (auto& kv : class_templates) tnames.insert(kv.first);
+            std::string btq = _resolve_named(node->name2, tnames);
+            if (!btq.empty() && !seen.count(btq)) {
+                auto& btpl = class_templates[btq];
+                auto saved_tp = cur_tparams;
+                cur_tparams = std::set<std::string>(tpl.tparams.begin(), tpl.tparams.end());
+                std::map<std::string,Ty*> subst_b;
+                for (size_t i = 0; i < btpl.tparams.size() && i < node->targs.size(); i++)
+                    subst_b[btpl.tparams[i]] = _ann_ty(node->targs[i], node->line);
+                cur_tparams = saved_tp;
+                for (auto& bf : _template_fields(btq, seen))
+                    fields.push_back({std::get<0>(bf), _subst_ty(std::get<1>(bf), subst_b), std::get<2>(bf)});
+            }
+        } else {
+            std::set<std::string> cnames;
+            for (auto& kv : classes) cnames.insert(kv.first);
+            std::string bq = _resolve_named(node->name2, cnames);
+            if (!bq.empty()) fields = _effective_fields(bq, {});
+        }
+    }
+    for (auto& f : tpl.fields) fields.push_back(f);
+    return fields;
+}
+
 inline Ty* Checker::_check_construct(const std::string& qual, std::vector<Node*>& args, int line, Node* call_node) {
     if (class_templates.count(qual)) {
         auto& tpl = class_templates[qual];
+        auto tfields = _template_fields(qual, {});
         int required = 0;
-        for (auto& f : tpl.fields) if (!std::get<2>(f)) required++;
-        if (!((int)args.size() >= required && (int)args.size() <= (int)tpl.fields.size())) {
-            std::string span = required == (int)tpl.fields.size() ? std::to_string(required) : std::to_string(required) + ".." + std::to_string(tpl.fields.size());
+        for (auto& f : tfields) if (!std::get<2>(f)) required++;
+        if (!((int)args.size() >= required && (int)args.size() <= (int)tfields.size())) {
+            std::string span = required == (int)tfields.size() ? std::to_string(required) : std::to_string(required) + ".." + std::to_string(tfields.size());
             throw PvError(qual.substr(qual.rfind('.') == std::string::npos ? 0 : qual.rfind('.') + 1) + "() takes " + span + " argument(s), got " + std::to_string(args.size()), line);
         }
         std::map<std::string,Ty*> subst;
         for (size_t i = 0; i < args.size(); i++) {
             Ty* aty = check_expr(args[i]);
-            _solve_tparam(std::get<1>(tpl.fields[i]), aty, subst, args[i]->line);
+            _solve_tparam(std::get<1>(tfields[i]), aty, subst, args[i]->line);
         }
         for (auto& tp : tpl.tparams)
             if (!subst.count(tp)) throw PvError("cannot infer type parameter '" + tp + "'", line);

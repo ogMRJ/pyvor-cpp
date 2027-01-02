@@ -278,7 +278,7 @@ static std::string compile_entry(const std::string& entry_path, bool test_mode =
     auto prog = load_program(entry_path);
     std::string cache_path;
     try {
-        std::string buf = "pyvor-src-v4-gentrait1";
+        std::string buf = "pyvor-src-v5-geninh1";
         buf += test_mode ? "test" : "prog";
         buf += overflow_check ? "check" : "wrap";
         for (auto* f : prog.files) {
