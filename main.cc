@@ -274,13 +274,14 @@ static Program load_program(const std::string& entry_path) {
     }
     return prog;
 }
-static std::string compile_entry(const std::string& entry_path, bool test_mode = false, bool overflow_check = true) {
+static std::string compile_entry(const std::string& entry_path, bool test_mode = false, bool overflow_check = true, bool debug_mode = false) {
     auto prog = load_program(entry_path);
     std::string cache_path;
     try {
-        std::string buf = "pyvor-src-v6-scope1";
+        std::string buf = "pyvor-src-v7-debug1";
         buf += test_mode ? "test" : "prog";
         buf += overflow_check ? "check" : "wrap";
+        buf += debug_mode ? "debug" : "nodebug";
         for (auto* f : prog.files) {
             buf += f->path;
             buf += '\0';
@@ -296,7 +297,7 @@ static std::string compile_entry(const std::string& entry_path, bool test_mode =
     Checker checker;
     auto* entry_file = prog.files[0];
     checker.check_program(entry_file->stmts, prog.files);
-    Gen gen(entry_file->stmts, &checker, prog.files, test_mode, overflow_check);
+    Gen gen(entry_file->stmts, &checker, prog.files, test_mode, overflow_check, debug_mode);
     std::string code = gen.generate();
     if (!cache_path.empty()) {
         try {
@@ -1560,6 +1561,28 @@ static bool repl_is_expr(const std::string& text) {
     }
 }
 
+static int cmd_debug(const std::vector<std::string>& args) {
+    if (args.empty()) { std::fprintf(stderr, "usage: pyvor debug FILE.pv [-- USERARGS...]\n"); return 2; }
+    std::string srcfile = args[0];
+    std::vector<std::string> user_args;
+    for (size_t i = 1; i < args.size(); i++) {
+        if (args[i] == "--") {
+            for (size_t j = i + 1; j < args.size(); j++) user_args.push_back(args[j]);
+            break;
+        }
+    }
+    if (!file_exists(srcfile)) { std::fprintf(stderr, "%s: error: cannot read file '%s'\n", srcfile.c_str(), srcfile.c_str()); return 1; }
+    std::string c_code = compile_entry(srcfile, false, true, true);
+    std::string out = (fs::temp_directory_path() / ("pyvor_debug_" + std::to_string((long long)getpid()))).string();
+    build_c(c_code, out, "2");
+    std::string cmdline = shell_quote(abs_path(out));
+    for (auto& ua : user_args) cmdline += " " + shell_quote(ua);
+    int rc = std::system(cmdline.c_str());
+    std::error_code ec;
+    fs::remove(out, ec);
+    return rc == -1 ? 1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : rc);
+}
+
 static int cmd_repl(std::vector<std::string> args) {
     (void)args;
     std::string history, prev_out;
@@ -1659,6 +1682,7 @@ static void print_help() {
     std::printf("  pyvor fmt [--check] FILE...       format source in place\n");
     std::printf("  pyvor lsp                         language server (stdio, diagnostics)\n");
     std::printf("  pyvor repl                        interactive REPL\n");
+    std::printf("  pyvor debug FILE.pv [-- USERARGS...]  debug (b <line>, s, c, p <var>, q)\n");
     std::printf("  pyvor publish <pkgdir> <regdir>   publish a package to a registry directory\n");
     std::printf("  pyvor init [NAME]                 scaffold a project\n");
     std::printf("  pyvor add <name|path|git-url>     install a package into .pyvor/packages\n");
@@ -1671,6 +1695,7 @@ int main(int argc, char** argv) {
     std::string cmd = av[0];
     try {
         if (cmd == "publish") return cmd_publish(std::vector<std::string>(av.begin() + 1, av.end()));
+        if (cmd == "debug") return cmd_debug(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "repl") return cmd_repl(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "lsp") return cmd_lsp(std::vector<std::string>(av.begin() + 1, av.end()));
         if (cmd == "fmt") return cmd_fmt(std::vector<std::string>(av.begin() + 1, av.end()));

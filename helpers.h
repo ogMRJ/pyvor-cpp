@@ -637,6 +637,18 @@ static PvScopeHolder* pv_scope_enter(void) {
     pv_scope_cur_slot = &h->list;
     return h;
 }
+static int pv_dbg_breaks[100000];
+static int pv_dbg_step = 1;
+static char pv_dbg_cmd[256];
+static int pv_dbg_should_stop(int line) {
+    if (pv_dbg_step) return 1;
+    return line >= 0 && line < 100000 && pv_dbg_breaks[line];
+}
+static void pv_dbg_prompt(void) {
+    printf("debug> "); fflush(stdout);
+    if (!fgets(pv_dbg_cmd, sizeof pv_dbg_cmd, stdin)) { strcpy(pv_dbg_cmd, "q"); return; }
+    pv_dbg_cmd[strcspn(pv_dbg_cmd, "\n")] = '\0';
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;

@@ -8,6 +8,7 @@ struct Gen {
     std::vector<FileInfo*> files;
     bool test_mode = false;
     bool overflow_check = true;
+    bool debug_mode = false;
     std::set<std::string> cur_ptr_params;
     std::set<std::string> thread_wrappers;
     std::map<std::string, Ty*> vec_types;
@@ -18,8 +19,8 @@ struct Gen {
     std::string cur_prefix;
     std::map<std::string, std::pair<std::string,std::string>> cur_aliases;
 
-    Gen(std::vector<Node*> s, Checker* c, std::vector<FileInfo*> f = {}, bool tm = false, bool oc = true)
-        : stmts(std::move(s)), checker(c), files(std::move(f)), test_mode(tm), overflow_check(oc) {
+    Gen(std::vector<Node*> s, Checker* c, std::vector<FileInfo*> f = {}, bool tm = false, bool oc = true, bool dbg = false)
+        : stmts(std::move(s)), checker(c), files(std::move(f)), test_mode(tm), overflow_check(oc), debug_mode(dbg) {
         if (files.empty()) files = c->files;
     }
     std::string fresh(const std::string& prefix) { return "_pv_" + prefix + std::to_string(++counter); }
@@ -85,6 +86,7 @@ struct Gen {
     std::pair<std::string,Ty*> _gen_method_inner(Node* e);
     std::vector<std::string> gen_expr_stmt_lines(Node* e, const std::string& ind);
     std::vector<std::string> gen_stmts(const std::vector<Node*>& stmts, int level, Node* funcdef = nullptr);
+    std::vector<std::string> _debug_hook_lines(Node* s, const std::string& ind, Node* funcdef);
     std::vector<std::string> gen_stmt(Node* s, int level, Node* funcdef = nullptr);
     std::vector<std::string> gen_for(Node* s, int level, Node* funcdef);
     std::string gen_function(Node* fd);

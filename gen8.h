@@ -107,14 +107,54 @@ inline std::vector<std::string> Gen::gen_expr_stmt_lines(Node* e, const std::str
     return {ind + "(void)(" + pr.first + ");"};
 }
 
+inline std::vector<std::string> Gen::_debug_hook_lines(Node* s, const std::string& ind, Node* funcdef) {
+    std::map<std::string, Ty*> var_tys;
+    if (funcdef) {
+        auto* fi = _func_info(funcdef);
+        if (fi) {
+            for (size_t i = 0; i < funcdef->params.size() && i < fi->sig_p.size(); i++)
+                var_tys[funcdef->params[i].name] = fi->sig_p[i];
+            for (auto& kv : fi->locals_conc) var_tys[kv.first] = kv.second;
+        }
+    } else {
+        var_tys = checker->global_conc;
+    }
+    int line = s->line;
+    std::vector<std::string> out;
+    out.push_back(ind + "{ if (pv_dbg_should_stop(" + std::to_string(line) + ")) {");
+    out.push_back(ind + "    printf(\"stop at line " + std::to_string(line) + "\\n\");");
+    out.push_back(ind + "    for (;;) {");
+    out.push_back(ind + "        pv_dbg_prompt();");
+    out.push_back(ind + "        if (!strcmp(pv_dbg_cmd, \"c\")) { pv_dbg_step = 0; break; }");
+    out.push_back(ind + "        else if (!strcmp(pv_dbg_cmd, \"s\")) { pv_dbg_step = 1; break; }");
+    out.push_back(ind + "        else if (!strncmp(pv_dbg_cmd, \"b \", 2)) { int _l = atoi(pv_dbg_cmd + 2); if (_l >= 0 && _l < 100000) pv_dbg_breaks[_l] = 1; printf(\"breakpoint at %d\\n\", _l); }");
+    out.push_back(ind + "        else if (!strncmp(pv_dbg_cmd, \"p \", 2)) {");
+    bool first = true;
+    for (auto& kv : var_tys) {
+        out.push_back(ind + "            " + std::string(first ? "if" : "else if") + " (!strcmp(pv_dbg_cmd + 2, \"" + kv.first + "\")) { " + print_fn(kv.second) + "(v_" + kv.first + "); putchar('\\n'); }");
+        first = false;
+    }
+    if (!var_tys.empty()) out.push_back(ind + "            else printf(\"no such variable\\n\");");
+    else out.push_back(ind + "            printf(\"no such variable\\n\");");
+    out.push_back(ind + "        }");
+    out.push_back(ind + "        else if (pv_dbg_cmd[0] == 'q') exit(0);");
+    out.push_back(ind + "        else printf(\"commands: c continue, s step, b <line>, p <var>, q quit\\n\");");
+    out.push_back(ind + "    }");
+    out.push_back(ind + "} }");
+    return out;
+}
+
 inline std::vector<std::string> Gen::gen_stmts(const std::vector<Node*>& stmts, int level, Node* funcdef) {
     std::vector<std::string> lines;
     std::string ind = std::string(level * 4, ' ');
     for (auto* s : stmts) {
+        if (debug_mode && s->k != "funcdef" && s->k != "classdef" && s->k != "enumdef" && s->k != "traitdef" && s->k != "impldef" && s->k != "externdef" && s->k != "import") {
+            auto hl = _debug_hook_lines(s, ind, funcdef);
+            lines.insert(lines.end(), hl.begin(), hl.end());
+        }
         auto ls = gen_stmt(s, level, funcdef);
         lines.insert(lines.end(), ls.begin(), ls.end());
     }
-    (void)ind;
     return lines;
 }
 
