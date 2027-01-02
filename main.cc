@@ -15,6 +15,8 @@
 namespace fs = std::filesystem;
 
 // ---------- small utils ----------
+static std::string pyvor_tmpdir();
+static std::string pyvor_cache_dir();
 static bool file_exists(const std::string& p) { return fs::is_regular_file(p); }
 static bool dir_exists(const std::string& p) { return fs::is_directory(p); }
 static std::string read_file_str(const std::string& p) {
@@ -288,7 +290,7 @@ static std::string compile_entry(const std::string& entry_path, bool test_mode =
             buf += read_file_str(f->path);
             buf += '\0';
         }
-        std::string cache_dir = (dir_exists("/tmp/opencode") ? std::string("/tmp/opencode") : fs::temp_directory_path().string()) + "/pyvor-cache";
+        std::string cache_dir = pyvor_cache_dir();
         cache_path = cache_dir + "/src_" + Sha256().hex(buf) + ".c";
         if (file_exists(cache_path)) return read_file_str(cache_path);
     } catch (...) {
@@ -318,6 +320,40 @@ static Checker check_entry(const std::string& entry_path) {
 }
 
 // ---------- build backends ----------
+static std::string pyvor_tmpdir() {
+    const char* env = std::getenv("PYVOR_TMPDIR");
+    if (env && *env) {
+        std::error_code ec;
+        fs::create_directories(env, ec);
+        return env;
+    }
+    return fs::temp_directory_path().string();
+}
+static std::string pyvor_cache_dir() {
+    const char* env = std::getenv("PYVOR_CACHE_DIR");
+    if (env && *env) {
+        std::error_code ec;
+        fs::create_directories(env, ec);
+        return env;
+    }
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) {
+        std::string p = (fs::path(xdg) / "pyvor").string();
+        std::error_code ec; fs::create_directories(p, ec);
+        return p;
+    }
+#ifdef _WIN32
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (local && *local) {
+        std::string p = (fs::path(local) / "pyvor" / "cache").string();
+        std::error_code ec; fs::create_directories(p, ec);
+        return p;
+    }
+#endif
+    std::string p = (fs::path(pyvor_tmpdir()) / "pyvor-cache").string();
+    std::error_code ec; fs::create_directories(p, ec);
+    return p;
+}
 static std::string _find_cc() {
     const char* env = std::getenv("CC");
     if (env && *env) return env;
@@ -338,7 +374,7 @@ static bool g_use_cache = true;
 static void build_c(const std::string& c_code, const std::string& out_path, const std::string& opt = "2",
                     bool march_native = false, bool overflow_check = true) {
     std::string cc = _find_cc();
-    std::string cache_dir = (fs::temp_directory_path() / "pyvor-cache").string();
+    std::string cache_dir = pyvor_cache_dir();
     std::string cache_exe;
     if (g_use_cache) {
         Sha256 sha;
@@ -356,7 +392,7 @@ static void build_c(const std::string& c_code, const std::string& out_path, cons
             }
         }
     }
-    std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+    std::string tmpdir = pyvor_tmpdir();
     std::string c_path = tmpdir + "/pyvor_gen_" + std::to_string((long long)getpid()) + ".c";
     write_file_str(c_path, c_code);
     std::string cmd = shell_quote(cc) + " -O" + opt + (overflow_check ? "" : " -fwrapv") + " -std=gnu11 -Wno-incompatible-pointer-types";
@@ -1313,7 +1349,7 @@ static PkgSource read_package_source(const std::string& source) {
         return {base.substr(0, base.size() - 3), "0.1.0", {{base, source}}};
     }
     if (source.rfind("http", 0) == 0 || source.rfind("git@", 0) == 0) {
-        std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+        std::string tmpdir = pyvor_tmpdir();
         tmpdir += "/pyvor_pkg_" + std::to_string((long long)getpid());
         std::string dest = tmpdir + "/pkg";
         std::string output;
@@ -1334,7 +1370,7 @@ static PkgSource read_package_source(const std::string& source) {
             std::string ver = pick_version(json_versions(index), spec);
             auto rels = json_files_for(index, ver);
             if (rels.empty()) throw PvError("registry package '" + nm + "@" + ver + "' lists no files");
-            std::string tmpdir = (dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string()) + "/pyvor_reg_" + std::to_string((long long)getpid());
+            std::string tmpdir = (pyvor_tmpdir()) + "/pyvor_reg_" + std::to_string((long long)getpid());
             std::vector<std::pair<std::string, std::string>> files;
             for (auto& rel : rels) {
                 std::string dest = joinp(tmpdir, rel);
@@ -1537,7 +1573,7 @@ static int cmd_test(const std::vector<std::string>& args) {
     for (auto& f : files) {
         std::printf("== %s\n", f.c_str());
         std::string c_code = compile_entry(f, true, true);
-        std::string tmpdir = dir_exists("/tmp/opencode") ? "/tmp/opencode" : fs::temp_directory_path().string();
+        std::string tmpdir = pyvor_tmpdir();
         std::string exe = tmpdir + "/pyvor_test_" + std::to_string((long long)getpid()) + "_" + std::to_string(std::hash<std::string>{}(f) % 100000);
         build_c(c_code, exe, "2");
         int rc = std::system((shell_quote(abs_path(exe))).c_str());

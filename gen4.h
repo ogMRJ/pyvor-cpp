@@ -85,6 +85,8 @@ inline bool Gen::_is_temp_container(Node* node) {
         if (kk != "list" && kk != "dict") return false;
         std::string k = node->k;
         if (k == "list" || k == "dictlit" || k == "compr") return true;
+        if (k == "binop" && node->op == "+" && kk == "list") return true;
+        if (k == "slice" && kk == "list") return true;
         if (k == "call") {
             Node* fn = node->f["fn"];
             if (fn->k == "name") {
@@ -127,6 +129,22 @@ inline std::string Gen::_copy_for_assign(const std::string& code, Ty* ty, Node* 
         return _clone_if(code, ty);
     return code;
 }
+inline bool Gen::_is_temp_owned(Node* node, Ty* ty) {
+    if (!node || !ty) return false;
+    std::string kk = deref(ty)->kind;
+    if (kk == "list" || kk == "dict") return _is_temp_container(node);
+    if (kk == "str") return _is_temp_str(node);
+    return false;
+}
+inline std::pair<std::string,Ty*> Gen::_wrap_temp_result(std::vector<std::string>& decls, std::vector<std::string>& frees, const std::string& code, Ty* ty) {
+    if (decls.empty()) return {code, ty};
+    std::string body = join_strs(decls, " ");
+    std::string fr = join_strs(frees, " ");
+    if (!ty || deref(ty)->kind == "void")
+        return {"({ " + body + " " + code + "; " + fr + " 0; })", ty};
+    std::string rtmp = fresh("tr");
+    return {"({ " + body + " " + c_type(deref(ty)) + " " + rtmp + " = " + code + "; " + fr + " " + rtmp + "; })", ty};
+}
 inline std::string Gen::_trait_wrap(const std::string& code, Ty* src_ty, Ty* dst_ty) {
     if (!dst_ty || !src_ty) return code;
     Ty* dst = deref(dst_ty);
@@ -162,6 +180,7 @@ inline std::string Gen::_emit_call(const std::string& callee, std::vector<std::s
                                    std::vector<Node*>& args, std::vector<Ty*>& param_tys, Ty* ret_ty) {
     std::vector<std::string> codes = prefix_codes;
     std::vector<std::string> decls;
+    std::vector<std::string> decl_frees;
     for (size_t idx = 0; idx < args.size(); idx++) {
         Node* a = args[idx];
         Ty* pty = idx < param_tys.size() ? param_tys[idx] : nullptr;
@@ -179,6 +198,8 @@ inline std::string Gen::_emit_call(const std::string& callee, std::vector<std::s
             } else {
                 std::string tmp = fresh("arg");
                 decls.push_back(c_type(deref(pty)) + " " + tmp + " = " + _copy_for_assign(ac, pty, a) + ";");
+                std::string fs = _elem_free_stmt(tmp, pty);
+                if (!fs.empty()) decl_frees.push_back(fs);
                 codes.push_back("&" + tmp);
             }
         } else if (pty && deref(pty)->kind == "str" && !_is_temp_str(a)) {
@@ -190,8 +211,9 @@ inline std::string Gen::_emit_call(const std::string& callee, std::vector<std::s
     std::string call = callee + "(" + join_strs(codes, ", ") + ")";
     if (decls.empty()) return call;
     std::string body = join_strs(decls, " ");
+    std::string frees = join_strs(decl_frees, " ");
     if (!ret_ty || deref(ret_ty)->kind == "void")
-        return "({ " + body + " " + call + "; 0; })";
+        return "({ " + body + " " + call + "; " + frees + " 0; })";
     std::string rtmp = fresh("ret");
-    return "({ " + body + " " + c_type(deref(ret_ty)) + " " + rtmp + " = " + call + "; " + rtmp + "; })";
+    return "({ " + body + " " + c_type(deref(ret_ty)) + " " + rtmp + " = " + call + "; " + frees + " " + rtmp + "; })";
 }

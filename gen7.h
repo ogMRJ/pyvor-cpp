@@ -81,10 +81,18 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
                 stmts.push_back("pv_sb_push(&" + bname + ", " + lit + ");");
             } else {
                 auto pr = gen_expr(part);
+                std::string pc = pr.first;
+                std::string ptmp;
+                if (_is_temp_owned(part, pr.second)) {
+                    ptmp = fresh("ft");
+                    stmts.push_back(c_type(deref(pr.second)) + " " + ptmp + " = " + pc + ";");
+                    pc = ptmp;
+                }
                 std::string tmp = fresh("fp");
-                stmts.push_back("PvStr " + tmp + " = " + tostr_fn(pr.second) + "(" + pr.first + ");");
+                stmts.push_back("PvStr " + tmp + " = " + tostr_fn(pr.second) + "(" + pc + ");");
                 stmts.push_back("pv_sb_push(&" + bname + ", " + tmp + ");");
                 stmts.push_back("pv_str_decref(" + tmp + ");");
+                if (!ptmp.empty()) stmts.push_back(_elem_free_stmt(ptmp, pr.second));
             }
         }
         stmts.push_back("PvStr " + rname + " = pv_sb_build(" + bname + ");");
@@ -116,6 +124,7 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
         std::string tmp = "_pv_c" + std::to_string(uid);
         auto ec_pr = gen_expr(e->f["expr"]);
         std::string ec_code = _copy_for_assign(ec_pr.first, ec_pr.second, e->f["expr"]);
+        ec_code = _retain_if_borrowed_str(ec_code, ec_pr.second, e->f["expr"]);
         std::string cond_code;
         bool has_cond = e->f.count("cond") > 0;
         if (has_cond) cond_code = gen_expr(e->f["cond"]).first;
@@ -143,14 +152,22 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
                     if (has_cond) scan.push_back(e->f["cond"]);
                     may_mutate = _body_may_mutate(scan, target);
                 }
-                std::string snap = may_mutate ? _clone_if(oc_pr.first, ot) : oc_pr.first;
+                bool temp_it = _is_temp_container(it);
+                if (temp_it) may_mutate = true;
+                std::string snap = temp_it ? oc_pr.first : (may_mutate ? _clone_if(oc_pr.first, ot) : oc_pr.first);
                 std::string vget = _clone_if("_pv_v" + std::to_string(uid) + ".d[_pv_i" + std::to_string(uid) + "]", deref(ot)->elem);
                 std::string free_snap = may_mutate ? vec_prefix(deref(ot)->elem) + "free(_pv_v" + std::to_string(uid) + "); " : "";
                 lines.push_back("{ " + c_type(ot) + " _pv_v" + std::to_string(uid) + " = " + snap + "; for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_v" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { v_" + e->name + " = " + vget + "; " + push + " } " + free_snap + "}");
             } else if (deref(ot)->kind == "dict") {
-                lines.push_back("{ " + c_type(Tnew("list", deref(ot)->elem)) + " _pv_v" + std::to_string(uid) + " = " + map_prefix(deref(ot)) + "keys(" + oc_pr.first + "); for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_v" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { v_" + e->name + " = " + "_pv_v" + std::to_string(uid) + ".d[_pv_i" + std::to_string(uid) + "]; " + push + " } }");
+                std::string kfree = "free(_pv_v" + std::to_string(uid) + ".d); ";
+                if (_is_temp_container(it)) {
+                    lines.push_back("{ " + c_type(ot) + " _pv_d" + std::to_string(uid) + " = " + oc_pr.first + "; " + c_type(Tnew("list", deref(ot)->elem)) + " _pv_v" + std::to_string(uid) + " = " + map_prefix(deref(ot)) + "keys(_pv_d" + std::to_string(uid) + "); for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_v" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { v_" + e->name + " = " + "_pv_v" + std::to_string(uid) + ".d[_pv_i" + std::to_string(uid) + "]; " + push + " } " + kfree + _elem_free_stmt("_pv_d" + std::to_string(uid), ot) + " }");
+                } else {
+                    lines.push_back("{ " + c_type(Tnew("list", deref(ot)->elem)) + " _pv_v" + std::to_string(uid) + " = " + map_prefix(deref(ot)) + "keys(" + oc_pr.first + "); for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_v" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { v_" + e->name + " = " + "_pv_v" + std::to_string(uid) + ".d[_pv_i" + std::to_string(uid) + "]; " + push + " } " + kfree + "}");
+                }
             } else if (deref(ot)->kind == "str") {
-                lines.push_back("{ PvStr _pv_s" + std::to_string(uid) + " = " + oc_pr.first + "; for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_s" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { pv_str_decref(v_" + e->name + "); v_" + e->name + " = pv_sidx_str(_pv_s" + std::to_string(uid) + ", _pv_i" + std::to_string(uid) + "); " + push + " } }");
+                std::string sfree = _is_temp_str(it) ? ("pv_str_decref(_pv_s" + std::to_string(uid) + "); ") : "";
+                lines.push_back("{ PvStr _pv_s" + std::to_string(uid) + " = " + oc_pr.first + "; for (int64_t _pv_i" + std::to_string(uid) + " = 0; _pv_i" + std::to_string(uid) + " < _pv_s" + std::to_string(uid) + ".n; _pv_i" + std::to_string(uid) + "++) { pv_str_decref(v_" + e->name + "); v_" + e->name + " = pv_sidx_str(_pv_s" + std::to_string(uid) + ", _pv_i" + std::to_string(uid) + "); " + push + " } " + sfree + "}");
             } else {
                 throw PvError("codegen: unsupported comprehension iterable", e->line);
             }
@@ -208,19 +225,69 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
         auto b1 = bound("start");
         auto b2 = bound("stop");
         std::string stepc = e->f.count("step") ? gen_expr(e->f["step"]).first : "1";
-        if (deref(oc_pr.second)->kind == "str")
+        if (deref(oc_pr.second)->kind == "str") {
+            if (_is_temp_owned(e->f["obj"], oc_pr.second)) {
+                std::string tmp = fresh("base");
+                std::vector<std::string> d = {"PvStr " + tmp + " = " + oc_pr.first + ";"};
+                std::vector<std::string> f = {"pv_str_decref(" + tmp + ");"};
+                return _wrap_temp_result(d, f, "pv_str_slice(" + tmp + ", " + b1.first + ", " + b2.first + ", " + stepc + ", " + std::to_string(b1.second) + ", " + std::to_string(b2.second) + ")", Tnew("str"));
+            }
             return {"pv_str_slice(" + oc_pr.first + ", " + b1.first + ", " + b2.first + ", " + stepc + ", " + std::to_string(b1.second) + ", " + std::to_string(b2.second) + ")", Tnew("str")};
-        if (deref(oc_pr.second)->kind == "list")
+        }
+        if (deref(oc_pr.second)->kind == "list") {
+            if (_is_temp_owned(e->f["obj"], oc_pr.second)) {
+                std::string tmp = fresh("base");
+                std::vector<std::string> d = {c_type(oc_pr.second) + " " + tmp + " = " + oc_pr.first + ";"};
+                std::vector<std::string> f = {"free(" + tmp + ".d);"};
+                return _wrap_temp_result(d, f, vec_prefix(deref(oc_pr.second)->elem) + "slice(" + tmp + ", " + b1.first + ", " + b2.first + ", " + stepc + ", " + std::to_string(b1.second) + ", " + std::to_string(b2.second) + ")", oc_pr.second);
+            }
             return {vec_prefix(deref(oc_pr.second)->elem) + "slice(" + oc_pr.first + ", " + b1.first + ", " + b2.first + ", " + stepc + ", " + std::to_string(b1.second) + ", " + std::to_string(b2.second) + ")", oc_pr.second};
+        }
         throw PvError("codegen: slice of non-list/non-str value", e->line);
     }
     if (k == "index") {
         auto oc_pr = gen_expr(e->f["obj"]);
         auto ic_pr = gen_expr(e->f["idx"]);
         Ty* ot = deref(oc_pr.second);
-        if (ot->kind == "str") return {"pv_sidx_str(" + oc_pr.first + ", " + ic_pr.first + ")", Tnew("str")};
-        if (ot->kind == "list") return {vec_prefix(ot->elem) + "get(" + oc_pr.first + ", " + ic_pr.first + ")", ot->elem};
-        if (ot->kind == "dict") return {map_prefix(ot) + "get_or_abort(" + oc_pr.first + ", " + ic_pr.first + ")", ot->val};
+        if (ot->kind == "str") {
+            if (_is_temp_owned(e->f["obj"], oc_pr.second)) {
+                std::string tmp = fresh("base");
+                std::vector<std::string> d = {"PvStr " + tmp + " = " + oc_pr.first + ";"};
+                std::vector<std::string> f = {"pv_str_decref(" + tmp + ");"};
+                return _wrap_temp_result(d, f, "pv_sidx_str(" + tmp + ", " + ic_pr.first + ")", Tnew("str"));
+            }
+            return {"pv_sidx_str(" + oc_pr.first + ", " + ic_pr.first + ")", Tnew("str")};
+        }
+        if (ot->kind == "list") {
+            if (_is_temp_owned(e->f["obj"], oc_pr.second)) {
+                std::string tmp = fresh("base");
+                std::vector<std::string> d = {c_type(oc_pr.second) + " " + tmp + " = " + oc_pr.first + ";"};
+                std::vector<std::string> f = {_elem_free_stmt(tmp, oc_pr.second)};
+                std::string res = _clone_elem_expr(vec_prefix(ot->elem) + "get(" + tmp + ", " + ic_pr.first + ")", ot->elem);
+                return _wrap_temp_result(d, f, res, ot->elem);
+            }
+            return {vec_prefix(ot->elem) + "get(" + oc_pr.first + ", " + ic_pr.first + ")", ot->elem};
+        }
+        if (ot->kind == "dict") {
+            std::vector<std::string> d, f;
+            std::string oc2 = oc_pr.first, ic2 = ic_pr.first;
+            bool obj_temp = _is_temp_owned(e->f["obj"], oc_pr.second);
+            if (obj_temp) {
+                std::string tmp = fresh("base");
+                d.push_back(c_type(oc_pr.second) + " " + tmp + " = " + oc_pr.first + ";");
+                f.push_back(_elem_free_stmt(tmp, oc_pr.second));
+                oc2 = tmp;
+            }
+            if (_is_temp_owned(e->f["idx"], ic_pr.second)) {
+                std::string tmp = fresh("idx");
+                d.push_back(c_type(deref(ic_pr.second)) + " " + tmp + " = " + ic_pr.first + ";");
+                f.push_back(_elem_free_stmt(tmp, ic_pr.second));
+                ic2 = tmp;
+            }
+            std::string res = map_prefix(ot) + "get_or_abort(" + oc2 + ", " + ic2 + ")";
+            if (obj_temp) res = _clone_elem_expr(res, ot->val);
+            return _wrap_temp_result(d, f, res, ot->val);
+        }
         throw PvError("codegen: index of non-list/non-str/non-dict value", e->line);
     }
     if (k == "attr") {

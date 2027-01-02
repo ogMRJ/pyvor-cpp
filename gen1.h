@@ -70,6 +70,9 @@ struct Gen {
     std::string _retain_if_borrowed_str(const std::string& code, Ty* ty, Node* node);
     bool _is_temp_container(Node* node);
     std::string _copy_for_assign(const std::string& code, Ty* ty, Node* node);
+    bool _is_temp_owned(Node* node, Ty* ty);
+    std::pair<std::string,Ty*> _wrap_temp_result(std::vector<std::string>& decls, std::vector<std::string>& frees, const std::string& code, Ty* ty);
+    std::pair<std::string,Ty*> _gen_binop_with_temps(const std::string& op, Node* lnode, const std::string& lc, Ty* lt, Node* rnode, const std::string& rc, Ty* rt, int line);
     std::string _trait_wrap(const std::string& code, Ty* src_ty, Ty* dst_ty);
     std::string _promote(const std::string& code, Ty* from_ty, Ty* to_ty);
     std::vector<std::string> _free_value_lines(const std::string& ind, const std::string& code, Ty* ty);
@@ -82,8 +85,9 @@ struct Gen {
     std::pair<std::string,Ty*> gen_user_member_call(Node* e);
     std::pair<std::string,Ty*> gen_call(Node* e);
     std::pair<std::string,Ty*> gen_module_method(const std::string& mod, const std::string& name, std::vector<Node*>& args, Node* e);
+    std::pair<std::string,Ty*> _gen_module_method_inner(const std::string& mod, const std::string& name, std::vector<Node*>& args, Node* e, std::map<int,std::string>* overrides = nullptr);
     std::pair<std::string,Ty*> gen_method(Node* e);
-    std::pair<std::string,Ty*> _gen_method_inner(Node* e);
+    std::pair<std::string,Ty*> _gen_method_inner(Node* e, const std::string& oc_override = "", std::vector<std::string>* arg_overrides = nullptr);
     std::vector<std::string> gen_expr_stmt_lines(Node* e, const std::string& ind);
     std::vector<std::string> gen_stmts(const std::vector<Node*>& stmts, int level, Node* funcdef = nullptr);
     std::vector<std::string> _debug_hook_lines(Node* s, const std::string& ind, Node* funcdef);

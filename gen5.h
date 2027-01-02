@@ -69,10 +69,30 @@ inline std::pair<std::string,Ty*> Gen::gen_binop(const std::string& op, const st
     }
     return {"((" + lc + ") " + op + " (" + rc + "))", Tnew("int")};
 }
+inline std::pair<std::string,Ty*> Gen::_gen_binop_with_temps(const std::string& op, Node* lnode, const std::string& lc, Ty* lt, Node* rnode, const std::string& rc, Ty* rt, int line) {
+    std::vector<std::string> decls, frees;
+    std::string lc2 = lc, rc2 = rc;
+    auto mat = [&](Node* node, const std::string& code, Ty* ty) -> std::string {
+        if (!_is_temp_owned(node, ty)) return code;
+        std::string tmp = fresh("op");
+        decls.push_back(c_type(deref(ty)) + " " + tmp + " = " + code + ";");
+        if (op == "+" && deref(ty)->kind == "list")
+            frees.push_back("free(" + tmp + ".d);");
+        else
+            frees.push_back(_elem_free_stmt(tmp, ty));
+        return tmp;
+    };
+    lc2 = mat(lnode, lc, lt);
+    rc2 = mat(rnode, rc, rt);
+    auto res = gen_binop(op, lc2, lt, rc2, rt, line);
+    return _wrap_temp_result(decls, frees, res.first, res.second);
+}
 inline std::pair<std::string,Ty*> Gen::gen_binop_expr(Node* e) {
     auto l = gen_expr(e->f["l"]);
     auto r = gen_expr(e->f["r"]);
-    return gen_binop(e->op, l.first, l.second, r.first, r.second, e->line);
+    if (e->op == "and" || e->op == "or")
+        return gen_binop(e->op, l.first, l.second, r.first, r.second, e->line);
+    return _gen_binop_with_temps(e->op, e->f["l"], l.first, l.second, e->f["r"], r.first, r.second, e->line);
 }
 inline std::pair<std::string,Ty*> Gen::gen_construct(const std::string& qual, std::vector<Node*>& args, Node* e) {
     (void)e;
@@ -139,7 +159,7 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
     if (name == "Ok" || name == "Err") {
         Ty* rt = node_ty(e);
         std::string fn = result_prefix(rt) + (name == "Ok" ? "ok" : "err");
-        return {fn + "(" + _clone_if(arg_codes[0], arg_tys[0]) + ")", rt};
+        return {fn + "(" + _copy_for_assign(arg_codes[0], arg_tys[0], e->child[0]) + ")", rt};
     }
     if (name == "race") {
         std::vector<std::string> decls, tmps;
@@ -170,28 +190,66 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
     if (name == "print") return {"0", Tnew("void")};
     if (name == "len") {
         Ty* at = arg_tys[0];
-        if (at->kind == "str" || at->kind == "list" || at->kind == "dict")
+        if (at->kind == "str" || at->kind == "list" || at->kind == "dict") {
+            if (_is_temp_owned(e->child[0], at)) {
+                std::string tmp = fresh("t");
+                std::vector<std::string> d = {c_type(deref(at)) + " " + tmp + " = " + arg_codes[0] + ";"};
+                std::vector<std::string> f = {_elem_free_stmt(tmp, at)};
+                return _wrap_temp_result(d, f, "(" + tmp + ").n", Tnew("int"));
+            }
             return {"(" + arg_codes[0] + ").n", Tnew("int")};
+        }
         if (at->kind == "builder") return {"(" + arg_codes[0] + ").n", Tnew("int")};
         throw PvError("codegen: len() of non-string/non-list/non-dict", e->line);
     }
     if (name == "int") {
-        if (deref(arg_tys[0])->kind == "str") return {"pv_to_i64(" + arg_codes[0] + ")", Tnew("int")};
+        if (deref(arg_tys[0])->kind == "str") {
+            if (_is_temp_owned(e->child[0], arg_tys[0])) {
+                std::string tmp = fresh("t");
+                std::vector<std::string> d = {"PvStr " + tmp + " = " + arg_codes[0] + ";"};
+                std::vector<std::string> f = {"pv_str_decref(" + tmp + ");"};
+                return _wrap_temp_result(d, f, "pv_to_i64(" + tmp + ")", Tnew("int"));
+            }
+            return {"pv_to_i64(" + arg_codes[0] + ")", Tnew("int")};
+        }
         return {"((int64_t)(" + arg_codes[0] + "))", Tnew("int")};
     }
     if (name == "float") {
-        if (deref(arg_tys[0])->kind == "str") return {"pv_to_f64(" + arg_codes[0] + ")", Tnew("float")};
+        if (deref(arg_tys[0])->kind == "str") {
+            if (_is_temp_owned(e->child[0], arg_tys[0])) {
+                std::string tmp = fresh("t");
+                std::vector<std::string> d = {"PvStr " + tmp + " = " + arg_codes[0] + ";"};
+                std::vector<std::string> f = {"pv_str_decref(" + tmp + ");"};
+                return _wrap_temp_result(d, f, "pv_to_f64(" + tmp + ")", Tnew("float"));
+            }
+            return {"pv_to_f64(" + arg_codes[0] + ")", Tnew("float")};
+        }
         return {"((double)(" + arg_codes[0] + "))", Tnew("float")};
     }
     if (name == "bool") {
         Ty* at = arg_tys[0];
-        if (at->kind == "str" || at->kind == "list" || at->kind == "dict" || at->kind == "builder")
+        if (at->kind == "str" || at->kind == "list" || at->kind == "dict" || at->kind == "builder") {
+            if (_is_temp_owned(e->child[0], at)) {
+                std::string tmp = fresh("t");
+                std::vector<std::string> d = {c_type(deref(at)) + " " + tmp + " = " + arg_codes[0] + ";"};
+                std::vector<std::string> f = {_elem_free_stmt(tmp, at)};
+                return _wrap_temp_result(d, f, "(" + tmp + ").n != 0", Tnew("bool"));
+            }
             return {"((" + arg_codes[0] + ").n != 0)", Tnew("bool")};
+        }
         if (at->kind == "result") return {result_prefix(at) + "is_ok(" + arg_codes[0] + ")", Tnew("bool")};
         if (at->kind == "class") return {"((" + arg_codes[0] + ") != NULL)", Tnew("bool")};
         return {"((" + arg_codes[0] + ") != 0)", Tnew("bool")};
     }
-    if (name == "str") return {tostr_fn(arg_tys[0]) + "(" + arg_codes[0] + ")", Tnew("str")};
+    if (name == "str") {
+        if (_is_temp_owned(e->child[0], arg_tys[0])) {
+            std::string tmp = fresh("t");
+            std::vector<std::string> d = {c_type(deref(arg_tys[0])) + " " + tmp + " = " + arg_codes[0] + ";"};
+            std::vector<std::string> f = {_elem_free_stmt(tmp, arg_tys[0])};
+            return _wrap_temp_result(d, f, tostr_fn(arg_tys[0]) + "(" + tmp + ")", Tnew("str"));
+        }
+        return {tostr_fn(arg_tys[0]) + "(" + arg_codes[0] + ")", Tnew("str")};
+    }
     if (name == "flush") return {"(fflush(stdout), 0)", Tnew("void")};
     if (name == "abs") {
         if (deref(arg_tys[0])->kind == "float") return {"fabs(" + arg_codes[0] + ")", Tnew("float")};
@@ -213,7 +271,7 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
             std::string ac = arg_codes[i2];
             Ty* pty = i2 < fi->sig_p.size() ? deref(fi->sig_p[i2]) : deref(arg_tys[i2]);
             if (pty->kind == "str" && !_is_temp_str(e->child[i2])) ac = "pv_str_retain(" + ac + ")";
-            else ac = _clone_if(ac, arg_tys[i2]);
+            else ac = _copy_for_assign(ac, arg_tys[i2], e->child[i2]);
             scodes.push_back(ac);
         }
         return {"pv_task_spawn_" + san_name(qual) + "(" + join_strs(scodes, ", ") + ")", Tnew("task", fi->sig_r, nullptr, qual)};

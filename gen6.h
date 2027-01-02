@@ -2,9 +2,33 @@
 #include "gen5.h"
 
 inline std::pair<std::string,Ty*> Gen::gen_module_method(const std::string& mod, const std::string& name, std::vector<Node*>& args, Node* e) {
+    std::vector<std::string> decls, frees;
+    std::map<int,std::string> overrides;
+    if (!(mod == "thread" && name == "spawn")) {
+        for (size_t idx = 0; idx < args.size(); idx++) {
+            Node* a = args[idx];
+            Ty* at = node_ty(a);
+            if (mod == "sort" && deref(at)->kind == "list" && deref(deref(at)->elem)->kind == "str") continue;
+            if (_is_temp_owned(a, at)) {
+                auto pr = gen_expr(a);
+                std::string tmp = fresh("marg");
+                decls.push_back(c_type(deref(at)) + " " + tmp + " = " + pr.first + ";");
+                frees.push_back(_elem_free_stmt(tmp, at));
+                overrides[(int)idx] = tmp;
+            }
+        }
+    }
+    auto res = _gen_module_method_inner(mod, name, args, e, overrides.empty() ? nullptr : &overrides);
+    return _wrap_temp_result(decls, frees, res.first, res.second);
+}
+inline std::pair<std::string,Ty*> Gen::_gen_module_method_inner(const std::string& mod, const std::string& name, std::vector<Node*>& args, Node* e, std::map<int,std::string>* overrides) {
     std::vector<std::string> codes;
     std::vector<Ty*> tys;
-    for (auto* a : args) { auto pr = gen_expr(a); codes.push_back(pr.first); tys.push_back(pr.second); }
+    for (size_t idx = 0; idx < args.size(); idx++) {
+        Node* a = args[idx];
+        if (overrides && overrides->count((int)idx)) { codes.push_back((*overrides)[(int)idx]); tys.push_back(node_ty(a)); }
+        else { auto pr = gen_expr(a); codes.push_back(pr.first); tys.push_back(pr.second); }
+    }
     auto dbl = [&](size_t i) { return "((double)(" + codes[i] + "))"; };
     if (mod == "math") {
         if (name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "exp" || name == "log")
@@ -175,21 +199,66 @@ inline std::pair<std::string,Ty*> Gen::gen_module_method(const std::string& mod,
 
 inline std::pair<std::string,Ty*> Gen::gen_method(Node* e) {
     if (!e->enum_variant_qual.empty()) return _gen_enum_construct(e);
-    return _gen_method_inner(e);
+    Node* obj = e->f["obj"];
+    if (obj && obj->k == "name" && cur_aliases.count(obj->name)) return _gen_method_inner(e);
+    Ty* ot = nullptr;
+    try { ot = deref(node_ty(obj)); } catch (...) { return _gen_method_inner(e); }
+    if (!ot || (ot->kind != "str" && ot->kind != "list" && ot->kind != "dict")) return _gen_method_inner(e);
+    std::vector<std::string> decls, frees;
+    std::string oc_override;
+    bool obj_temp = _is_temp_owned(obj, ot);
+    if (obj_temp) {
+        auto oc_pr = gen_expr(obj);
+        std::string tmp = fresh("mobj");
+        decls.push_back(c_type(ot) + " " + tmp + " = " + oc_pr.first + ";");
+        oc_override = tmp;
+        if (e->name != "keys" && e->name != "values") frees.push_back(_elem_free_stmt(tmp, ot));
+    }
+    std::vector<std::string> arg_overrides;
+    std::vector<std::string>* arg_ov_ptr = nullptr;
+    if (e->name != "set") {
+        arg_overrides.assign(e->child.size(), "");
+        for (size_t idx = 0; idx < e->child.size(); idx++) {
+            Node* a = e->child[idx];
+            Ty* at = node_ty(a);
+            if (_is_temp_owned(a, at)) {
+                auto pr = gen_expr(a);
+                std::string tmp = fresh("marg");
+                decls.push_back(c_type(deref(at)) + " " + tmp + " = " + pr.first + ";");
+                frees.push_back(_elem_free_stmt(tmp, at));
+                arg_overrides[idx] = tmp;
+            }
+        }
+        arg_ov_ptr = &arg_overrides;
+    }
+    auto res = _gen_method_inner(e, oc_override, arg_ov_ptr);
+    std::string code = res.first;
+    if (e->name == "get" && ot->kind == "dict" && obj_temp) code = _clone_elem_expr(code, res.second);
+    return _wrap_temp_result(decls, frees, code, res.second);
 }
 
-inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
+inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e, const std::string& oc_override, std::vector<std::string>* arg_overrides) {
     std::string name = e->name;
     if (e->f["obj"] && e->f["obj"]->k == "name" && cur_aliases.count(e->f["obj"]->name)) {
         auto target = cur_aliases[e->f["obj"]->name];
         if (target.first == "builtin") return gen_module_method(target.second, name, e->child, e);
         return gen_user_member_call(e);
     }
-    auto oc_pr = gen_expr(e->f["obj"]);
-    std::string oc = oc_pr.first;
-    Ty* ot = oc_pr.second;
+    std::string oc;
+    Ty* ot = nullptr;
+    if (!oc_override.empty()) {
+        oc = oc_override;
+        ot = deref(node_ty(e->f["obj"]));
+    } else {
+        auto oc_pr = gen_expr(e->f["obj"]);
+        oc = oc_pr.first;
+        ot = oc_pr.second;
+    }
     std::vector<std::string> arg_codes;
-    for (auto* a : e->child) arg_codes.push_back(gen_expr(a).first);
+    for (size_t idx = 0; idx < e->child.size(); idx++) {
+        if (arg_overrides && !(*arg_overrides)[idx].empty()) arg_codes.push_back((*arg_overrides)[idx]);
+        else arg_codes.push_back(gen_expr(e->child[idx]).first);
+    }
     if (deref(ot)->kind == "trait") {
         auto& tinfo = checker->traits[deref(ot)->cls];
         auto mit = tinfo.methods.find(name);
@@ -199,7 +268,7 @@ inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
         std::vector<std::string> acodes;
         for (size_t i = 0; i < e->child.size(); i++) {
             Ty* pty = i < ptys.size() ? ptys[i] : node_ty(e->child[i]);
-            acodes.push_back(_clone_if(arg_codes[i], pty));
+            acodes.push_back(_copy_for_assign(arg_codes[i], pty, e->child[i]));
         }
         std::string tv = fresh("tv");
         std::vector<std::string> stmts;
