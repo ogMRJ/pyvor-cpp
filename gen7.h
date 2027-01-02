@@ -189,7 +189,13 @@ inline std::pair<std::string,Ty*> Gen::gen_expr(Node* e) {
         auto ec_pr = gen_expr(e->f["e"]);
         Ty* et = deref(ec_pr.second);
         std::string tmp = fresh("task");
-        return {"({ PvTask_" + san_name(et->cls) + " " + tmp + " = " + ec_pr.first + "; if (!" + tmp + ".box->done) pv_thread_join(" + tmp + ".tid); " + tmp + ".box->result; })", et->elem};
+        bool is_spawn = e->f["e"]->k == "call";
+        std::string dec = "if (" + tmp + ".box->refs > 0) " + tmp + ".box->refs--; ";
+        std::string freec = is_spawn ? ("if (" + tmp + ".box->refs == 0 && !" + tmp + ".box->scoped) free(" + tmp + ".box); ") : "";
+        if (deref(et->elem)->kind == "void")
+            return {"({ PvTask_" + san_name(et->cls) + " " + tmp + " = " + ec_pr.first + "; pv_thread_join(" + tmp + ".tid); " + dec + freec + "0; })", et->elem};
+        std::string rv = fresh("tr");
+        return {"({ PvTask_" + san_name(et->cls) + " " + tmp + " = " + ec_pr.first + "; pv_thread_join(" + tmp + ".tid); " + c_type(et->elem) + " " + rv + " = " + tmp + ".box->result; " + dec + freec + rv + "; })", et->elem};
     }
     if (k == "binop") return gen_binop_expr(e);
     if (k == "slice") {

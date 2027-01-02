@@ -102,6 +102,10 @@ inline std::vector<std::string> Gen::gen_expr_stmt_lines(Node* e, const std::str
             : map_prefix(deref(pr.second)) + "free(" + tmp + ");";
         return {ind + "{ " + c_type(deref(pr.second)) + " " + tmp + " = " + pr.first + "; " + freefn + " }"};
     }
+    if (deref(pr.second)->kind == "task" && e->k == "call") {
+        std::string tmp = fresh("task");
+        return {ind + "{ PvTask_" + san_name(deref(pr.second)->cls) + " " + tmp + " = " + pr.first + "; pv_thread_join(" + tmp + ".tid); if (" + tmp + ".box->refs > 0) " + tmp + ".box->refs--; if (" + tmp + ".box->refs == 0 && !" + tmp + ".box->scoped) free(" + tmp + ".box); }"};
+    }
     if (deref(pr.second)->kind == "void")
         return {ind + pr.first + ";"};
     return {ind + "(void)(" + pr.first + ");"};

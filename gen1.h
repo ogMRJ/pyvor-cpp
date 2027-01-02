@@ -242,10 +242,9 @@ struct Gen {
             auto* fd = kv.second->node;
             if (!fd->is_async) continue;
             std::string san = san_name(kv.first);
-            std::string fields;
+            std::string fields = "volatile int done; int refs; int scoped; ";
             for (size_t i = 0; i < kv.second->sig_p.size(); i++) fields += c_type(kv.second->sig_p[i]) + " p" + std::to_string(i) + ";";
             fields += deref(kv.second->sig_r)->kind == "void" ? " int _pv_unused;" : " " + c_type(kv.second->sig_r) + " result;";
-            fields += " volatile int done;";
             lines.push_back("typedef struct { " + fields + " } PvTaskBox_" + san + ";");
             lines.push_back("typedef struct { PvTaskBox_" + san + "* box; int64_t tid; } PvTask_" + san + ";");
         }

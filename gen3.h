@@ -134,12 +134,14 @@ inline std::string Gen::task_helper_defs() {
                 "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)((PvThrBox*)data)->data;\n"
                 "    (void)" + real + "(" + callargs + ");\n"
                 "    b->done = 1;\n"
+                "    free(data);\n"
                 "    return NULL;\n}");
         } else {
             out.push_back("static void* pv_task_thread_" + san + "(void* data) {\n"
                 "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)((PvThrBox*)data)->data;\n"
                 "    b->result = " + real + "(" + callargs + ");\n"
                 "    b->done = 1;\n"
+                "    free(data);\n"
                 "    return NULL;\n}");
         }
         std::string ps;
@@ -150,13 +152,13 @@ inline std::string Gen::task_helper_defs() {
         out.push_back("static PvTask_" + san + " pv_task_spawn_" + san + "(" + (ps.empty() ? std::string("void") : ps) + ") {\n"
             "    PvTaskBox_" + san + "* b = (PvTaskBox_" + san + "*)malloc(sizeof(PvTaskBox_" + san + "));\n"
             + assigns +
-            "    b->done = 0;\n"
+            "    b->done = 0; b->refs = 1; b->scoped = 0;\n"
             "#ifndef __wasi__\n"
-            "    PvTask_" + san + " t; t.box = b; t.tid = pv_thread_start(pv_task_thread_" + san + ", b); pv_scope_register(t.tid, &b->done); return t;\n"
+            "    PvTask_" + san + " t; t.box = b; t.tid = pv_thread_start(pv_task_thread_" + san + ", b); if (t.tid < 0) { " + (deref(ret)->kind == "void" ? "(void)" + real + "(" + callargs + ");" : "b->result = " + real + "(" + callargs + ");") + " b->done = 1; } pv_scope_register(t.tid, &b->done, b); return t;\n"
             "#else\n"
             "    " + wasi_call + "\n"
             "    b->done = 1;\n"
-            "    pv_scope_register(-1, &b->done);\n"
+            "    pv_scope_register(-1, &b->done, b);\n"
             "    PvTask_" + san + " t; t.box = b; t.tid = -1; return t;\n"
             "#endif\n}");
     }

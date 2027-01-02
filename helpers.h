@@ -589,25 +589,44 @@ static void pv_net_close(int64_t fd) {
 }
 #ifndef __wasi__
 typedef struct { int64_t id; void* data; } PvThrBox;
-static pthread_t pv_thr_handles[128];
-static volatile int pv_thr_done[128];
-static int pv_thr_count = 0;
+static pthread_t pv_thr_handles[512];
+static volatile int pv_thr_done[512];
+static int pv_thr_state[512];
+static pthread_mutex_t pv_thr_lock = PTHREAD_MUTEX_INITIALIZER;
 static int64_t pv_thread_start(void* (*fn)(void*), void* data) {
-    if (pv_thr_count >= 128) { free(data); return -1; }
+    int slot = -1;
+    pthread_mutex_lock(&pv_thr_lock);
+    for (int i = 0; i < 512; i++) if (pv_thr_state[i] == 0 || pv_thr_state[i] == 2) { slot = i; break; }
+    if (slot >= 0) pv_thr_state[slot] = 1;
+    pthread_mutex_unlock(&pv_thr_lock);
+    if (slot < 0) return -1;
     PvThrBox* box = (PvThrBox*)malloc(sizeof(PvThrBox));
-    box->id = pv_thr_count;
+    box->id = slot;
     box->data = data;
-    int64_t id = pv_thr_count++;
-    pv_thr_done[id] = 0;
-    if (pthread_create(&pv_thr_handles[id], NULL, fn, box) != 0) { free(box); free(data); return -1; }
-    return id;
+    pv_thr_done[slot] = 0;
+    if (pthread_create(&pv_thr_handles[slot], NULL, fn, box) != 0) {
+        free(box);
+        pthread_mutex_lock(&pv_thr_lock); pv_thr_state[slot] = 0; pthread_mutex_unlock(&pv_thr_lock);
+        return -1;
+    }
+    return slot;
 }
 static void pv_thread_join(int64_t id) {
-    if (id < 0 || id >= pv_thr_count) return;
-    pthread_join(pv_thr_handles[id], NULL);
+    if (id < 0 || id >= 512) return;
+    pthread_mutex_lock(&pv_thr_lock);
+    if (pv_thr_state[id] != 1) { pthread_mutex_unlock(&pv_thr_lock); return; }
+    pv_thr_state[id] = 3;
+    pthread_t h = pv_thr_handles[id];
+    pthread_mutex_unlock(&pv_thr_lock);
+    pthread_join(h, NULL);
+    pthread_mutex_lock(&pv_thr_lock); pv_thr_state[id] = 2; pthread_mutex_unlock(&pv_thr_lock);
 }
 static int64_t pv_thread_done(int64_t id) {
-    if (id < 0 || id >= pv_thr_count) return 1;
+    if (id < 0 || id >= 512) return 1;
+    pthread_mutex_lock(&pv_thr_lock);
+    int st = pv_thr_state[id];
+    pthread_mutex_unlock(&pv_thr_lock);
+    if (st == 2) return 1;
     return pv_thr_done[id] ? 1 : 0;
 }
 #else
@@ -615,18 +634,27 @@ static int64_t pv_thread_start(void* (*fn)(void*), void* data) { (void)fn; free(
 static void pv_thread_join(int64_t id) { (void)id; }
 static int64_t pv_thread_done(int64_t id) { (void)id; return 1; }
 #endif
-typedef struct PvScopeEnt { int64_t tid; volatile int* done; struct PvScopeEnt* next; } PvScopeEnt;
+typedef struct PvScopeEnt { int64_t tid; volatile int* done; void* box; struct PvScopeEnt* next; } PvScopeEnt;
+typedef struct { volatile int done; int refs; int scoped; } PvTaskBoxBase;
 static _Thread_local PvScopeEnt** pv_scope_cur_slot = NULL;
-static void pv_scope_register(int64_t tid, volatile int* done) {
+static void pv_scope_register(int64_t tid, volatile int* done, void* boxv) {
     if (!pv_scope_cur_slot) return;
     PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
-    e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+    e->tid = tid; e->done = done; e->box = boxv; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
+    if (boxv) { PvTaskBoxBase* b = (PvTaskBoxBase*)boxv; b->refs++; b->scoped = 1; }
 }
 typedef struct PvScopeHolder { PvScopeEnt* list; PvScopeEnt** prev; } PvScopeHolder;
 static void pv_scope_cleanup(PvScopeHolder** pp) {
     PvScopeHolder* h = *pp;
     if (!h) return;
-    for (PvScopeEnt* e = h->list; e; e = e->next) { if (!*e->done) pv_thread_join(e->tid); }
+    PvScopeEnt* e = h->list;
+    while (e) {
+        PvScopeEnt* nx = e->next;
+        pv_thread_join(e->tid);
+        if (e->box) { PvTaskBoxBase* b = (PvTaskBoxBase*)e->box; if (b->refs > 0) b->refs--; if (b->refs == 0) free(b); }
+        free(e);
+        e = nx;
+    }
     pv_scope_cur_slot = h->prev;
     free(h);
     *pp = NULL;
