@@ -415,28 +415,325 @@ static std::string build_llvm_native(const std::string& srcfile, const std::stri
 }
 
 // ---------- fmt ----------
-static std::string format_source(const std::string& src) {
-    std::vector<std::string> out;
-    int blank_run = 0;
-    for (auto& raw : split_lines(src)) {
-        std::string line;
-        for (char ch : raw) {
-            if (ch == '\t') line += "    ";
-            else line += ch;
-        }
-        while (!line.empty() && (line.back() == ' ' || line.back() == '\r' || line.back() == '\t')) line.pop_back();
-        if (trim_str(line).empty()) {
-            if (++blank_run > 1) continue;
-            out.push_back("");
-        } else {
-            blank_run = 0;
-            out.push_back(line);
+static std::string fmt_ann(Ann* ann) {
+    if (!ann) return "";
+    if (ann->kind == "list") return "list[" + fmt_ann(ann->a) + "]";
+    if (ann->kind == "dict") return "dict[" + fmt_ann(ann->a) + ", " + fmt_ann(ann->b) + "]";
+    if (ann->kind == "result") return "Result[" + fmt_ann(ann->a) + ", " + fmt_ann(ann->b) + "]";
+    if (ann->kind == "task") return "Task[" + fmt_ann(ann->a) + "]";
+    if (ann->kind == "generic") {
+        std::string s = join_strs(ann->parts, ".") + "[";
+        for (size_t i = 0; i < ann->args.size(); i++) { if (i) s += ", "; s += fmt_ann(ann->args[i]); }
+        return s + "]";
+    }
+    if (ann->kind == "qclass") return join_strs(ann->parts, ".");
+    if (ann->kind == "class") return ann->parts.empty() ? std::string("") : ann->parts[0];
+    return ann->kind;
+}
+static std::string fmt_str_lit(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char ch : s) {
+        if (ch == '"') out += "\\\"";
+        else if (ch == '\\') out += "\\\\";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\t') out += "\\t";
+        else if (ch == '\r') out += "\\r";
+        else out += (char)ch;
+    }
+    out += "\"";
+    return out;
+}
+static std::string fmt_float_lit(double v) {
+    if (std::isinf(v)) return v > 0 ? "1e999" : "-1e999";
+    if (std::isnan(v)) return "1e999";
+    for (int prec : {15, 16, 17}) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.*g", prec, v);
+        if (std::strtod(buf, nullptr) == v) {
+            std::string r = buf;
+            if (r.find('e') == std::string::npos && r.find('E') == std::string::npos && r.find('.') == std::string::npos) r += ".0";
+            return r;
         }
     }
-    while (!out.empty() && out.back().empty()) out.pop_back();
-    std::string s = join_strs(out, "\n");
-    if (!s.empty()) s += "\n";
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.17g", v);
+    std::string r = buf;
+    if (r.find('.') == std::string::npos && r.find('e') == std::string::npos) r += ".0";
+    return r;
+}
+static int fmt_prec(const std::string& op) {
+    if (op == "or") return 1;
+    if (op == "and") return 2;
+    if (op == "+" || op == "-") return 5;
+    if (op == "*" || op == "/" || op == "//" || op == "%") return 6;
+    return 4;
+}
+static std::string fmt_expr(Node* e, int min_prec = 0);
+static std::string fmt_expr(Node* e, int min_prec) {
+    std::string k = e->k;
+    if (k == "int") return std::to_string(e->iv);
+    if (k == "float") return fmt_float_lit(e->fv);
+    if (k == "bool") return e->bv ? "True" : "False";
+    if (k == "str") return fmt_str_lit(e->name);
+    if (k == "name") return e->name;
+    if (k == "fstr") {
+        std::string s = "f\"";
+        for (auto* c : e->child) {
+            if (c->k == "strlit") {
+                std::string lit = fmt_str_lit(c->name);
+                s += lit.substr(1, lit.size() - 2);
+            } else {
+                s += "{" + fmt_expr(c) + "}";
+            }
+        }
+        return s + "\"";
+    }
+    if (k == "list") {
+        std::string s = "[";
+        for (size_t i = 0; i < e->child.size(); i++) { if (i) s += ", "; s += fmt_expr(e->child[i]); }
+        return s + "]";
+    }
+    if (k == "dictlit") {
+        std::string s = "{";
+        for (size_t i = 0; i < e->pairs.size(); i++) { if (i) s += ", "; s += fmt_expr(e->pairs[i].first) + ": " + fmt_expr(e->pairs[i].second); }
+        return s + "}";
+    }
+    if (k == "compr") {
+        std::string s = "[" + fmt_expr(e->f["expr"]) + " for " + e->name + " in " + fmt_expr(e->f["it"]);
+        if (e->f.count("cond")) s += " if " + fmt_expr(e->f["cond"]);
+        return s + "]";
+    }
+    if (k == "index") return fmt_expr(e->f["obj"], 8) + "[" + fmt_expr(e->f["idx"]) + "]";
+    if (k == "slice") {
+        auto bound = [&](const char* pn) -> std::string {
+            auto it = e->f.find(pn);
+            return it != e->f.end() ? fmt_expr(it->second) : std::string("");
+        };
+        std::string s = fmt_expr(e->f["obj"], 8) + "[" + bound("start") + ":" + bound("stop");
+        if (e->f.count("step")) s += ":" + bound("step");
+        return s + "]";
+    }
+    if (k == "attr") return fmt_expr(e->f["obj"], 8) + "." + e->name;
+    if (k == "call") {
+        std::string s = fmt_expr(e->f["fn"], 8) + "(";
+        for (size_t i = 0; i < e->child.size(); i++) { if (i) s += ", "; s += fmt_expr(e->child[i]); }
+        return s + ")";
+    }
+    if (k == "method") {
+        std::string s = fmt_expr(e->f["obj"], 8) + "." + e->name + "(";
+        for (size_t i = 0; i < e->child.size(); i++) { if (i) s += ", "; s += fmt_expr(e->child[i]); }
+        return s + ")";
+    }
+    if (k == "await") return "await " + fmt_expr(e->f["e"], 8);
+    if (k == "tryop") return fmt_expr(e->f["e"], 8) + "?";
+    if (k == "unary") {
+        if (e->op == "not") {
+            std::string s = "not " + fmt_expr(e->f["e"], 3);
+            return min_prec > 3 ? "(" + s + ")" : s;
+        }
+        std::string s = "-" + fmt_expr(e->f["e"], 7);
+        return min_prec > 7 ? "(" + s + ")" : s;
+    }
+    if (k == "binop") {
+        int p = fmt_prec(e->op);
+        std::string s = fmt_expr(e->f["l"], p) + " " + e->op + " " + fmt_expr(e->f["r"], p + 1);
+        return p < min_prec ? "(" + s + ")" : s;
+    }
+    throw PvError("fmt: unsupported expression '" + k + "'", e->line);
+}
+static std::string fmt_pattern(Node* p) {
+    if (p->k == "wild") return "_";
+    std::string s = join_strs(p->strs, ".");
+    if (!p->strs2.empty()) s += "(" + join_strs(p->strs2, ", ") + ")";
     return s;
+}
+static std::string fmt_params(const std::vector<Param>& params) {
+    std::string s;
+    for (size_t i = 0; i < params.size(); i++) {
+        if (i) s += ", ";
+        s += params[i].name;
+        if (params[i].ann) s += ": " + fmt_ann(params[i].ann);
+    }
+    return s;
+}
+static std::vector<std::string> fmt_stmt(Node* s, const std::string& ind);
+static std::vector<std::string> fmt_suite(const std::vector<Node*>& body, const std::string& ind) {
+    if (body.empty()) return {ind + "pass"};
+    std::vector<std::string> lines;
+    for (auto* st : body) {
+        auto ls = fmt_stmt(st, ind);
+        lines.insert(lines.end(), ls.begin(), ls.end());
+    }
+    return lines;
+}
+static std::vector<std::string> fmt_funcdef(Node* s, const std::string& ind, const std::string& prefix) {
+    std::string head = ind + prefix + "def " + s->name;
+    if (!s->strs.empty()) head += "<" + join_strs(s->strs, ", ") + ">";
+    head += "(" + fmt_params(s->params) + ")";
+    if (s->retann) head += " -> " + fmt_ann(s->retann);
+    if (!s->needs.empty()) head += " needs { " + join_strs(s->needs, ", ") + " }";
+    head += ":";
+    std::vector<std::string> lines = {head};
+    auto body = fmt_suite(s->child, ind + "    ");
+    lines.insert(lines.end(), body.begin(), body.end());
+    return lines;
+}
+static std::vector<std::string> fmt_stmt(Node* s, const std::string& ind) {
+    std::string k = s->k;
+    if (k == "import") {
+        std::string line = ind + "import " + s->name;
+        if (!s->name2.empty()) line += " as " + s->name2;
+        return {line};
+    }
+    if (k == "annassign") {
+        std::string line = ind + s->name + ": " + fmt_ann(s->ann);
+        if (s->has_expr) line += " = " + fmt_expr(s->f["expr"]);
+        return {line};
+    }
+    if (k == "assign") return {ind + s->name + " = " + fmt_expr(s->f["expr"])};
+    if (k == "augassign") {
+        std::string tgt = s->f.count("target") ? fmt_expr(s->f["target"]) : s->name;
+        return {ind + tgt + " " + s->op + "= " + fmt_expr(s->f["expr"])};
+    }
+    if (k == "attrassign") return {ind + fmt_expr(s->f["obj"]) + "." + s->name + " = " + fmt_expr(s->f["expr"])};
+    if (k == "indexassign") return {ind + fmt_expr(s->f["obj"]) + "[" + fmt_expr(s->f["idx"]) + "] = " + fmt_expr(s->f["expr"])};
+    if (k == "exprstmt") return {ind + fmt_expr(s->f["expr"])};
+    if (k == "if") {
+        std::vector<std::string> lines;
+        for (size_t i = 0; i < s->pairs.size(); i++) {
+            lines.push_back(ind + (i == 0 ? "if " : "elif ") + fmt_expr(s->pairs[i].first) + ":");
+            auto body = fmt_suite(s->pairs[i].second->child, ind + "    ");
+            lines.insert(lines.end(), body.begin(), body.end());
+        }
+        if (!s->child2.empty()) {
+            lines.push_back(ind + "else:");
+            auto body = fmt_suite(s->child2[0]->child, ind + "    ");
+            lines.insert(lines.end(), body.begin(), body.end());
+        }
+        return lines;
+    }
+    if (k == "while") {
+        std::vector<std::string> lines = {ind + "while " + fmt_expr(s->f["cond"]) + ":"};
+        auto body = fmt_suite(s->child, ind + "    ");
+        lines.insert(lines.end(), body.begin(), body.end());
+        return lines;
+    }
+    if (k == "for") {
+        std::vector<std::string> lines = {ind + "for " + s->name + " in " + fmt_expr(s->f["it"]) + ":"};
+        auto body = fmt_suite(s->child, ind + "    ");
+        lines.insert(lines.end(), body.begin(), body.end());
+        return lines;
+    }
+    if (k == "scope") {
+        std::vector<std::string> lines = {ind + "scope:"};
+        auto body = fmt_suite(s->child, ind + "    ");
+        lines.insert(lines.end(), body.begin(), body.end());
+        return lines;
+    }
+    if (k == "try") {
+        std::vector<std::string> lines = {ind + "try:"};
+        auto body = fmt_suite(s->child, ind + "    ");
+        lines.insert(lines.end(), body.begin(), body.end());
+        for (auto* h : s->child2) {
+            std::string head = ind + "except";
+            if (!h->name.empty()) head += " " + h->name;
+            if (!h->name2.empty()) head += " as " + h->name2;
+            lines.push_back(head + ":");
+            auto hb = fmt_suite(h->child, ind + "    ");
+            lines.insert(lines.end(), hb.begin(), hb.end());
+        }
+        return lines;
+    }
+    if (k == "match") {
+        std::vector<std::string> lines = {ind + "match " + fmt_expr(s->f["expr"]) + ":"};
+        for (auto& pr : s->pairs) {
+            lines.push_back(ind + "    case " + fmt_pattern(pr.first) + ":");
+            auto body = fmt_suite(pr.second->child, ind + "        ");
+            lines.insert(lines.end(), body.begin(), body.end());
+        }
+        return lines;
+    }
+    if (k == "return") {
+        if (!s->has_expr) return {ind + "return"};
+        return {ind + "return " + fmt_expr(s->f["expr"])};
+    }
+    if (k == "break" || k == "continue" || k == "pass") return {ind + k};
+    if (k == "funcdef") return fmt_funcdef(s, ind, s->is_async ? "async " : "");
+    if (k == "externdef") {
+        std::string head = ind + "extern fn " + s->name + "(" + fmt_params(s->params) + ")";
+        if (s->retann) head += " -> " + fmt_ann(s->retann);
+        if (!s->name2.empty() && s->name2 != s->name) head += " = " + fmt_str_lit(s->name2);
+        return {head};
+    }
+    if (k == "classdef") {
+        std::string head = ind + "class " + s->name;
+        if (!s->strs.empty()) head += "<" + join_strs(s->strs, ", ") + ">";
+        if (!s->name2.empty()) {
+            head += "(" + s->name2;
+            if (!s->targs.empty()) {
+                head += "[";
+                for (size_t i = 0; i < s->targs.size(); i++) { if (i) head += ", "; head += fmt_ann(s->targs[i]); }
+                head += "]";
+            }
+            head += ")";
+        }
+        head += ":";
+        std::vector<std::string> lines = {head};
+        for (auto* item : s->child) {
+            auto ls = fmt_stmt(item, ind + "    ");
+            lines.insert(lines.end(), ls.begin(), ls.end());
+        }
+        return lines;
+    }
+    if (k == "enumdef") {
+        std::vector<std::string> lines = {ind + "enum " + s->name + ":"};
+        for (auto* v : s->child) {
+            if (v->fields.empty()) {
+                lines.push_back(ind + "    " + v->name);
+            } else {
+                lines.push_back(ind + "    " + v->name + ":");
+                for (auto& fl : v->fields)
+                    lines.push_back(ind + "        " + std::get<0>(fl) + ": " + fmt_ann(std::get<1>(fl)));
+            }
+        }
+        return lines;
+    }
+    if (k == "traitdef") {
+        std::vector<std::string> lines = {ind + "trait " + s->name + ":"};
+        for (auto* m : s->child) {
+            std::string head = ind + "    def " + m->name;
+            if (!m->strs.empty()) head += "<" + join_strs(m->strs, ", ") + ">";
+            head += "(" + fmt_params(m->params) + ")";
+            if (m->retann) head += " -> " + fmt_ann(m->retann);
+            lines.push_back(head);
+        }
+        return lines;
+    }
+    if (k == "impldef") {
+        std::vector<std::string> lines = {ind + "impl " + s->name + " for " + s->name2 + ":"};
+        for (auto* m : s->child) {
+            auto ls = fmt_stmt(m, ind + "    ");
+            lines.insert(lines.end(), ls.begin(), ls.end());
+        }
+        return lines;
+    }
+    throw PvError("fmt: unsupported statement '" + k + "'", s->line);
+}
+static std::string format_source(const std::string& src) {
+    auto stmts = parse_source_cpp(src);
+    std::vector<std::string> out;
+    bool prev_def = false;
+    static const std::set<std::string> DEF_KINDS = {"funcdef", "classdef", "enumdef", "traitdef", "impldef", "externdef"};
+    for (auto* s : stmts) {
+        auto block = fmt_stmt(s, "");
+        bool is_def = DEF_KINDS.count(s->k) > 0;
+        if (!out.empty() && (prev_def || is_def)) out.push_back("");
+        out.insert(out.end(), block.begin(), block.end());
+        prev_def = is_def;
+    }
+    while (!out.empty() && out.back().empty()) out.pop_back();
+    if (out.empty()) return "";
+    return join_strs(out, "\n") + "\n";
 }
 static int cmd_fmt(const std::vector<std::string>& args) {
     bool check_only = std::find(args.begin(), args.end(), "--check") != args.end();
