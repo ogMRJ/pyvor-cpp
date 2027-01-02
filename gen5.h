@@ -141,6 +141,32 @@ inline std::pair<std::string,Ty*> Gen::gen_call(Node* e) {
         std::string fn = result_prefix(rt) + (name == "Ok" ? "ok" : "err");
         return {fn + "(" + _clone_if(arg_codes[0], arg_tys[0]) + ")", rt};
     }
+    if (name == "race") {
+        std::vector<std::string> decls, tmps;
+        for (size_t i = 0; i < arg_codes.size(); i++) {
+            std::string tmp = fresh("race");
+            decls.push_back("PvTask_" + san_name(deref(arg_tys[i])->cls) + " " + tmp + " = " + arg_codes[i] + ";");
+            tmps.push_back(tmp);
+        }
+        Ty* rt = deref(arg_tys[0])->elem;
+        std::string cond;
+        for (size_t i = 0; i < tmps.size(); i++) { if (i) cond += " || "; cond += tmps[i] + ".box->done"; }
+        std::string body = join_strs(decls, " ");
+        if (deref(rt)->kind == "void") {
+            body += "while (!(" + cond + ")) sched_yield();";
+            for (auto& t : tmps) body += "if (" + t + ".box->done) { pv_thread_join(" + t + ".tid); break; }";
+            body += " 0;";
+        } else {
+            std::string rv = fresh("rr");
+            body += c_type(rt) + " " + rv + " = " + zero_expr(rt) + ";";
+            body += "while (!(" + cond + ")) sched_yield();";
+            for (size_t i = 0; i < tmps.size(); i++) {
+                body += std::string(i == 0 ? "if" : "else if") + " (" + tmps[i] + ".box->done) { pv_thread_join(" + tmps[i] + ".tid); " + rv + " = " + tmps[i] + ".box->result; }";
+            }
+            body += " " + rv + ";";
+        }
+        return {"({ " + body + " })", rt};
+    }
     if (name == "print") return {"0", Tnew("void")};
     if (name == "len") {
         Ty* at = arg_tys[0];

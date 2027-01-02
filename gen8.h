@@ -509,13 +509,9 @@ inline std::vector<std::string> Gen::gen_stmt(Node* s, int level, Node* funcdef)
         int uid = counter++;
         std::vector<std::string> lines;
         lines.push_back(ind + "{");
-        lines.push_back(ind + "    PvScopeEnt* _pv_scope" + std::to_string(uid) + " = NULL;");
-        lines.push_back(ind + "    PvScopeEnt** _pv_prev" + std::to_string(uid) + " = pv_scope_cur_slot;");
-        lines.push_back(ind + "    pv_scope_cur_slot = &_pv_scope" + std::to_string(uid) + ";");
+        lines.push_back(ind + "    PvScopeHolder* _pv_h" + std::to_string(uid) + " __attribute__((cleanup(pv_scope_cleanup))) = pv_scope_enter();");
         auto body = gen_stmts(s->child, level + 1, funcdef);
         lines.insert(lines.end(), body.begin(), body.end());
-        lines.push_back(ind + "    pv_scope_cur_slot = _pv_prev" + std::to_string(uid) + ";");
-        lines.push_back(ind + "    for (PvScopeEnt* _pv_e" + std::to_string(uid) + " = _pv_scope" + std::to_string(uid) + "; _pv_e" + std::to_string(uid) + "; _pv_e" + std::to_string(uid) + " = _pv_e" + std::to_string(uid) + "->next) { if (!*_pv_e" + std::to_string(uid) + "->done) pv_thread_join(_pv_e" + std::to_string(uid) + "->tid); }");
         lines.push_back(ind + "}");
         return lines;
     }

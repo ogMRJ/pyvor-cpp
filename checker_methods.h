@@ -229,6 +229,17 @@ inline Ty* Checker::_check_call(Node* e) {
         if (name == "Ok") return Tnew("result", at, Tnew("var"));
         return Tnew("result", Tnew("var"), at);
     }
+    if (name == "race") {
+        if (e->child.empty()) throw PvError("race() takes at least 1 task argument", line);
+        Ty* elem = nullptr;
+        for (auto* a : e->child) {
+            Ty* at = deref(check_expr(a));
+            if (at->kind != "task") throw PvError("race() arguments must be tasks (call an async function first)", a->line);
+            if (!elem) elem = at->elem;
+            else unify(elem, at->elem, a->line, "race() task result types must match");
+        }
+        return elem;
+    }
     if (name == "print") {
         _require_cap("io", line, "print()");
         for (auto* a : e->child) {

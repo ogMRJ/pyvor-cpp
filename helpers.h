@@ -622,6 +622,21 @@ static void pv_scope_register(int64_t tid, volatile int* done) {
     PvScopeEnt* e = (PvScopeEnt*)malloc(sizeof(PvScopeEnt));
     e->tid = tid; e->done = done; e->next = *pv_scope_cur_slot; *pv_scope_cur_slot = e;
 }
+typedef struct PvScopeHolder { PvScopeEnt* list; PvScopeEnt** prev; } PvScopeHolder;
+static void pv_scope_cleanup(PvScopeHolder** pp) {
+    PvScopeHolder* h = *pp;
+    if (!h) return;
+    for (PvScopeEnt* e = h->list; e; e = e->next) { if (!*e->done) pv_thread_join(e->tid); }
+    pv_scope_cur_slot = h->prev;
+    free(h);
+    *pp = NULL;
+}
+static PvScopeHolder* pv_scope_enter(void) {
+    PvScopeHolder* h = (PvScopeHolder*)malloc(sizeof(PvScopeHolder));
+    h->list = NULL; h->prev = pv_scope_cur_slot;
+    pv_scope_cur_slot = &h->list;
+    return h;
+}
 #ifndef __wasi__
 static jmp_buf pv_test_jmp;
 static int pv_test_active = 0;

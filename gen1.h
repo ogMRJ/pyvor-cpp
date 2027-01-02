@@ -186,6 +186,7 @@ struct Gen {
         lines.push_back("#endif");
         lines.push_back("#include <time.h>");
         lines.push_back("#include <unistd.h>");
+        lines.push_back("#include <sched.h>");
         lines.push_back("#ifndef __wasi__");
         lines.push_back("#ifdef _WIN32");
         lines.push_back("#include <winsock2.h>");
