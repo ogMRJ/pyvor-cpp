@@ -39,7 +39,8 @@ struct Checker {
     std::map<std::pair<std::string,std::vector<std::string>>, std::string> class_instantiations;
     struct EnumInfo { Node* node; std::string prefix; std::vector<std::pair<std::string, std::vector<std::pair<std::string,Ty*>>>> variants; };
     std::map<std::string, EnumInfo> enums;
-    struct TraitInfo { Node* node; std::string prefix; std::map<std::string, std::pair<std::vector<Ty*>,Ty*>> methods; };
+    struct TraitMethodInfo { std::vector<std::string> tparams; std::vector<Ty*> param_tys; Ty* ret_ty = nullptr; };
+    struct TraitInfo { Node* node; std::string prefix; std::map<std::string, TraitMethodInfo> methods; };
     std::map<std::string, TraitInfo> traits;
     std::map<std::string, std::vector<std::string>> trait_impls;
     struct FuncTpl { Node* node; std::string prefix; std::vector<std::string> tparams; std::vector<Ty*> param_tys; Ty* ret_ty; };
@@ -261,15 +262,35 @@ struct Checker {
             }
             unify(ann, actual, line, "generic argument type mismatch"); return;
         }
+        if (ann->kind == "result") {
+            Ty* act = deref(actual);
+            if (act->kind == "result") {
+                _solve_tparam(ann->elem, act->elem, subst, line);
+                _solve_tparam(ann->val, act->val, subst, line);
+                return;
+            }
+            unify(ann, actual, line, "generic argument type mismatch"); return;
+        }
+        if (ann->kind == "task") {
+            Ty* act = deref(actual);
+            if (act->kind == "task") {
+                _solve_tparam(ann->elem, act->elem, subst, line);
+                return;
+            }
+            unify(ann, actual, line, "generic argument type mismatch"); return;
+        }
         unify(ann, actual, line, "generic argument type mismatch");
     }
     Ty* _subst_ty(Ty* ty, std::map<std::string,Ty*>& subst) {
         if (ty->kind == "tparam") return copy_ty(subst[ty->cls]);
         if (ty->kind == "list") return Tnew("list", _subst_ty(ty->elem, subst));
         if (ty->kind == "dict") return Tnew("dict", _subst_ty(ty->elem, subst), _subst_ty(ty->val, subst));
+        if (ty->kind == "result") return Tnew("result", _subst_ty(ty->elem, subst), _subst_ty(ty->val, subst));
+        if (ty->kind == "task") return Tnew("task", _subst_ty(ty->elem, subst), nullptr, ty->cls);
         return copy_ty(ty);
     }
     Ty* _call_generic(const std::string& qual, std::vector<Node*>& args, int line, Node* call_node = nullptr);
+    std::string _instantiate_trait_method(const std::string& cq, const std::string& mname, const std::vector<std::string>& tps, std::map<std::string,Ty*>& subst, int line);
     std::string _resolve_enum_name(const std::string& name) {
         for (auto cand : { _qual(cur_prefix, name), name })
             if (enums.count(cand)) return cand;

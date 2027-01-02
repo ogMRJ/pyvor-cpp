@@ -67,7 +67,7 @@ inline bool Gen::_is_temp_str(Node* node) {
             if (ot->kind == "trait") {
                 auto& tm = checker->traits[ot->cls].methods;
                 auto it = tm.find(nm);
-                if (it != tm.end()) return deref(it->second.second)->kind == "str";
+                if (it != tm.end()) return deref(it->second.ret_ty)->kind == "str";
             }
             return false;
         }

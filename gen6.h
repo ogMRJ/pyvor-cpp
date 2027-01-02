@@ -194,8 +194,8 @@ inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
         auto& tinfo = checker->traits[deref(ot)->cls];
         auto mit = tinfo.methods.find(name);
         if (mit == tinfo.methods.end()) throw PvError("codegen: trait has no method '" + name + "'", e->line);
-        Ty* ret_ty = mit->second.second;
-        std::vector<Ty*> ptys = mit->second.first;
+        Ty* ret_ty = e->trait_insts.empty() ? mit->second.ret_ty : node_ty(e);
+        std::vector<Ty*> ptys = mit->second.param_tys;
         std::vector<std::string> acodes;
         for (size_t i = 0; i < e->child.size(); i++) {
             Ty* pty = i < ptys.size() ? ptys[i] : node_ty(e->child[i]);
@@ -216,7 +216,10 @@ inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
             auto* cinfo = checker->classes[impls[idx]];
             auto mit2 = cinfo->methods.find(name);
             if (mit2 == cinfo->methods.end()) continue;
-            std::string call = mit2->second->node->cname + "((" + cls_struct(impls[idx]) + "*)" + tv + ".obj";
+            std::string cn = mit2->second->node->cname;
+            auto iit2 = e->trait_insts.find(impls[idx]);
+            if (iit2 != e->trait_insts.end()) cn = checker->funcs[iit2->second]->node->cname;
+            std::string call = cn + "((" + cls_struct(impls[idx]) + "*)" + tv + ".obj";
             for (auto& ac : acodes) call += ", " + ac;
             call += ")";
             cases += "case " + std::to_string(idx) + ": " + (rv.empty() ? call + "; break;" : rv + " = " + call + "; break;");
@@ -252,6 +255,8 @@ inline std::pair<std::string,Ty*> Gen::_gen_method_inner(Node* e) {
             q = cit->second->base;
         }
         if (!mi) throw PvError("codegen: class has no method '" + name + "'", e->line);
+        auto iit3 = e->trait_insts.find(owner);
+        if (iit3 != e->trait_insts.end()) mi = checker->funcs[iit3->second];
         std::vector<Ty*> rest(mi->sig_p.begin() + (mi->sig_p.empty() ? 0 : 1), mi->sig_p.end());
         std::string self_code = owner == deref(ot)->cls ? oc : "((" + cls_struct(owner) + "*)(" + oc + "))";
         return {_emit_call(mi->node->cname, {self_code}, e->child, rest, mi->sig_r), mi->sig_r};

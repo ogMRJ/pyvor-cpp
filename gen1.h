@@ -406,6 +406,7 @@ struct Gen {
             for (auto& mkv : ci->methods) {
                 auto* mi = mkv.second;
                 Node* mnode = mi->node;
+                if (!mnode->strs.empty()) continue;
                 std::string ps;
                 for (size_t i = 0; i < mnode->params.size() && i < mi->sig_p.size(); i++) {
                     if (!ps.empty()) ps += ", ";

@@ -113,11 +113,18 @@ inline void Checker::check_program(std::vector<Node*> entry_stmts, std::vector<F
                 auto& tinfo = traits[s->qualname];
                 for (auto* msig : s->child) {
                     if (msig->params.empty()) throw PvError("trait method '" + msig->name + "' needs a first parameter (usually 'self')", msig->line);
+                    auto saved_tp = cur_tparams;
+                    cur_tparams = std::set<std::string>(msig->strs.begin(), msig->strs.end());
                     std::vector<Ty*> ptys;
                     for (size_t pi = 1; pi < msig->params.size(); pi++)
                         ptys.push_back(msig->params[pi].ann ? _ann_ty(msig->params[pi].ann, msig->params[pi].line) : Tnew("var"));
                     Ty* rt = msig->retann ? _ann_ty(msig->retann, msig->line) : Tnew("var");
-                    tinfo.methods[msig->name] = {ptys, rt};
+                    cur_tparams = saved_tp;
+                    TraitMethodInfo tmi;
+                    tmi.tparams = msig->strs;
+                    tmi.param_tys = ptys;
+                    tmi.ret_ty = rt;
+                    tinfo.methods[msig->name] = tmi;
                 }
             }
         }
@@ -160,14 +167,19 @@ inline void Checker::check_program(std::vector<Node*> entry_stmts, std::vector<F
                         throw PvError("trait '" + tq.substr(tq.rfind('.') == std::string::npos ? 0 : tq.rfind('.') + 1) + "' has no method '" + mnode->name + "'", mnode->line);
                     if (mnode->params.empty())
                         throw PvError("method '" + mnode->name + "' needs a first parameter (usually 'self')", mnode->line);
+                    auto saved_tp = cur_tparams;
+                    cur_tparams = std::set<std::string>(mnode->strs.begin(), mnode->strs.end());
                     std::vector<Ty*> ptys;
                     for (size_t pi = 1; pi < mnode->params.size(); pi++)
                         ptys.push_back(mnode->params[pi].ann ? _ann_ty(mnode->params[pi].ann, mnode->params[pi].line) : Tnew("var"));
                     Ty* rt = mnode->retann ? _ann_ty(mnode->retann, mnode->line) : Tnew("var");
+                    cur_tparams = saved_tp;
+                    if (mnode->strs != tit->second.tparams)
+                        throw PvError("impl method '" + mnode->name + "' type parameters do not match trait '" + tq.substr(tq.rfind('.') == std::string::npos ? 0 : tq.rfind('.') + 1) + "'", mnode->line);
                     std::vector<std::string> a1, a2;
                     for (auto* p : ptys) a1.push_back(show_ty(p));
-                    for (auto* p : tit->second.first) a2.push_back(show_ty(p));
-                    if (a1 != a2 || show_ty(rt) != show_ty(tit->second.second))
+                    for (auto* p : tit->second.param_tys) a2.push_back(show_ty(p));
+                    if (a1 != a2 || show_ty(rt) != show_ty(tit->second.ret_ty))
                         throw PvError("impl method '" + mnode->name + "' signature does not match trait '" + tq.substr(tq.rfind('.') == std::string::npos ? 0 : tq.rfind('.') + 1) + "'", mnode->line);
                     mnode->qualname = cq + "." + mnode->name;
                     mnode->cname = "pv_mth_" + san_name(cq) + "_" + mnode->name;

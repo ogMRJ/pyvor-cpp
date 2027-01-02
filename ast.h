@@ -46,6 +46,7 @@ struct Node {
     std::string qualname;
     std::string cname;
     std::string inst_qual;
+    std::map<std::string, std::string> trait_insts; // cq -> instantiated qualname (generic trait/method calls)
     std::string enum_variant_qual;
     int enum_variant_idx = -1;
     bool is_extern = false;

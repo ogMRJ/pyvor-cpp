@@ -670,8 +670,10 @@ inline std::string Gen::generate() {
             auto* ff = _file_for_prefix(ci->prefix);
             cur_prefix = ff ? ff->prefix : ci->prefix;
             if (ff) cur_aliases = ff->aliases;
-            for (auto& mkv : ci->methods)
+            for (auto& mkv : ci->methods) {
+                if (!mkv.second->node->strs.empty()) continue; // generic originals generated per instantiation
                 body_parts.push_back(gen_function(mkv.second->node));
+            }
         }
     }
     auto* entry = files.empty() ? nullptr : files[0];

@@ -442,6 +442,13 @@ struct Parser {
             Tok mname = expect_name("a method name");
             Node* m = new_node("traitsig", mname.line);
             m->name = mname.val;
+            if (accept("<")) {
+                while (true) {
+                    m->strs.push_back(expect_name("a type parameter name").val);
+                    if (!accept(",")) break;
+                }
+                expect(">");
+            }
             m->params = parse_params();
             if (accept("->")) m->retann = parse_type();
             expect_newline();

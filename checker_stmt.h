@@ -92,10 +92,13 @@ inline void Checker::_register_class_fields(Node* node) {
                 throw PvError("duplicate method '" + mname + "' in class '" + node->name + "'", item->line);
             if (item->params.empty())
                 throw PvError("method '" + mname + "' needs a first parameter (usually 'self')", item->line);
+            auto saved_tp = cur_tparams;
+            cur_tparams = std::set<std::string>(item->strs.begin(), item->strs.end());
             std::vector<Ty*> ptys;
             for (size_t pi = 1; pi < item->params.size(); pi++)
                 ptys.push_back(item->params[pi].ann ? _ann_ty(item->params[pi].ann, item->params[pi].line) : Tnew("var"));
             Ty* rt = item->retann ? _ann_ty(item->retann, item->line) : Tnew("var");
+            cur_tparams = saved_tp;
             item->qualname = qual + "." + mname;
             item->cname = "pv_mth_" + san_name(qual) + "_" + mname;
             _validate_needs(item);
@@ -152,6 +155,7 @@ inline void Checker::_check_class_body(Node* node) {
     definite = saved_def;
     for (auto& mkv : cinfo->methods) {
         Node* mnode = mkv.second->node;
+        if (!mnode->strs.empty()) continue; // generic methods checked per instantiation
         auto s_env = env; auto s_func = cur_func; Node* s_node = cur_node; Ty* s_ret = cur_ret_ty;
         auto s_needs = cur_needs; bool s_has = has_needs; auto s_def = definite;
         env.clear();
@@ -242,10 +246,13 @@ inline std::string Checker::_instantiate_class(const std::string& tq, std::vecto
             if (item->k != "funcdef") continue;
             if (item->params.empty())
                 throw PvError("method '" + item->name + "' needs a first parameter (usually 'self')", item->line);
+            auto saved_tp = cur_tparams;
+            cur_tparams = std::set<std::string>(item->strs.begin(), item->strs.end());
             std::vector<Ty*> ptys;
             for (size_t pi = 1; pi < item->params.size(); pi++)
                 ptys.push_back(item->params[pi].ann ? _ann_ty(item->params[pi].ann, item->params[pi].line) : Tnew("var"));
             Ty* rt = item->retann ? _ann_ty(item->retann, item->line) : Tnew("var");
+            cur_tparams = saved_tp;
             item->qualname = conc + "." + item->name;
             item->cname = "pv_mth_" + san_name(conc) + "_" + item->name;
             _validate_needs(item);
@@ -260,6 +267,34 @@ inline std::string Checker::_instantiate_class(const std::string& tq, std::vecto
     cur_subst = saved_subst;
     cur_prefix = saved_prefix;
     return conc;
+}
+
+inline std::string Checker::_instantiate_trait_method(const std::string& cq, const std::string& mname, const std::vector<std::string>& tps, std::map<std::string,Ty*>& subst, int line) {
+    auto cit = classes.find(cq);
+    if (cit == classes.end() || !cit->second->methods.count(mname))
+        throw PvError("class '" + cq.substr(cq.rfind('.') == std::string::npos ? 0 : cq.rfind('.') + 1) + "' has no method '" + mname + "'", line);
+    auto* impl = cit->second->methods[mname];
+    std::string suffix;
+    for (auto& tp : tps) { if (!suffix.empty()) suffix += "_"; suffix += san_name(show_ty(subst[tp])); }
+    std::string iqual = cq + "." + mname + "$" + suffix;
+    if (funcs.count(iqual)) return iqual;
+    Node* node_copy = clone_node(impl->node);
+    node_copy->qualname = iqual;
+    node_copy->strs.clear();
+    node_copy->cname = "pv_mth_" + san_name(iqual);
+    auto* fi = new FuncInfo();
+    fi->node = node_copy;
+    fi->prefix = cit->second->prefix;
+    fi->param_tys.push_back(Tnew("class", nullptr, nullptr, cq));
+    for (auto* p : impl->param_tys) fi->param_tys.push_back(_subst_ty(p, subst));
+    fi->ret_ty = _subst_ty(impl->ret_ty, subst);
+    funcs[iqual] = fi;
+    instantiated_quals.push_back(iqual);
+    auto saved_subst = cur_subst;
+    for (auto& kv : subst) cur_subst[kv.first] = kv.second;
+    try { _check_function(node_copy); } catch (...) { cur_subst = saved_subst; throw; }
+    cur_subst = saved_subst;
+    return iqual;
 }
 
 inline Ty* Checker::_call_generic(const std::string& qual, std::vector<Node*>& args, int line, Node* call_node) {

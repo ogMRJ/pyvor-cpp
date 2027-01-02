@@ -43,11 +43,24 @@ inline Ty* Checker::_check_method(Node* e) {
         auto& tmethods = traits[ot->cls].methods;
         auto it = tmethods.find(name);
         if (it == tmethods.end()) throw PvError("trait '" + show_ty(ot) + "' has no method '" + name + "'", line);
-        if (e->child.size() != it->second.first.size())
-            throw PvError("method '" + name + "' takes " + std::to_string(it->second.first.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
+        if (e->child.size() != it->second.param_tys.size())
+            throw PvError("method '" + name + "' takes " + std::to_string(it->second.param_tys.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
+        if (!it->second.tparams.empty()) {
+            std::map<std::string,Ty*> subst;
+            for (size_t i = 0; i < e->child.size(); i++) {
+                Ty* aty = check_expr(e->child[i]);
+                _solve_tparam(it->second.param_tys[i], aty, subst, e->child[i]->line);
+            }
+            for (auto& tp : it->second.tparams) if (!subst.count(tp)) subst[tp] = Tnew("int");
+            e->trait_insts.clear();
+            auto iit = trait_impls.find(ot->cls);
+            if (iit != trait_impls.end())
+                for (auto& cq : iit->second) e->trait_insts[cq] = _instantiate_trait_method(cq, name, it->second.tparams, subst, line);
+            return _subst_ty(it->second.ret_ty, subst);
+        }
         for (size_t i = 0; i < e->child.size(); i++)
-            unify(copy_ty(it->second.first[i]), check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
-        return copy_ty(it->second.second);
+            unify(copy_ty(it->second.param_tys[i]), check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
+        return copy_ty(it->second.ret_ty);
     }
     if (ot->kind == "result") {
         if (name == "is_ok" || name == "is_err") { arity(0); return Tnew("bool"); }
@@ -62,6 +75,17 @@ inline Ty* Checker::_check_method(Node* e) {
         auto* minfo = found.second;
         if (e->child.size() != minfo->param_tys.size())
             throw PvError("method '" + name + "' takes " + std::to_string(minfo->param_tys.size()) + " argument(s), got " + std::to_string(e->child.size()), line);
+        if (!minfo->node->strs.empty()) {
+            std::map<std::string,Ty*> subst;
+            for (size_t i = 0; i < e->child.size(); i++) {
+                Ty* aty = check_expr(e->child[i]);
+                _solve_tparam(minfo->param_tys[i], aty, subst, e->child[i]->line);
+            }
+            for (auto& tp : minfo->node->strs) if (!subst.count(tp)) subst[tp] = Tnew("int");
+            e->trait_insts.clear();
+            e->trait_insts[found.first] = _instantiate_trait_method(found.first, name, minfo->node->strs, subst, line);
+            return _subst_ty(minfo->ret_ty, subst);
+        }
         for (size_t i = 0; i < e->child.size(); i++)
             unify(minfo->param_tys[i], check_expr(e->child[i]), e->child[i]->line, "argument type mismatch in method '" + name + "'");
         return minfo->ret_ty;
